@@ -41,6 +41,7 @@ All writes default to **dry-run**. Set repository **Variables** (Settings → Se
 | `LEMMAPILOT_REFRESH_STALE` | `false` | Refresh stale/behind PRs via update-branch (fork heads supported); skips `[batch]` PRs; one refresh per head; not for bare CI failures |
 | `LEMMAPILOT_OPEN_SUBMISSION` | `false` | Open a prepared upstream PR after occupancy check (requires `CROSS_REPO_TOKEN`); verifies by read-back |
 | `LEMMAPILOT_OWNER_MERGE_SWEEP` | `false` | Merge Ilak's own PRs in **non-fork owner repos only** when all gates pass (see below) |
+| `LEMMAPILOT_PREPARED_SUBMISSIONS` | empty | JSON list of pre-approved prepared submissions (`upstream`, `target`, `head`, optional `parent_pr`/`title`). May also be a secret. Dry-run reports what would be submitted. |
 
 **Never enabled:** force-push, altering mathematics, faking proofs, suppressing `sorryAx`, relabeling `verify`, bypassing leases, duplicating an occupied target, touching `#235868`, merging on upstream repos or into forks of upstream projects.
 
@@ -62,11 +63,21 @@ Private owner repos may be included only via `PRIVATE_WATCH_REPOS` and are redac
 
 - One batched alert per run with exact blocker and next action.
 - **Tracking issue** in this repo is created/updated on scheduled runs even when action dry-run is on (uses `github.token`). Sections per run kind (`priority` / `hourly` / `daily-digest` / `parent-watch`) so runs do not clobber each other. Body size is capped.
-- **Email** sends only when the finding fingerprint changes, or on the daily digest — never every 5 minutes. Dedupe state is cached across runs (`artifacts/alert_state.json` via Actions cache).
+- **Email** sends only when **that run kind's** finding fingerprint changes, or on the daily digest — never every 5 minutes. Priority and hourly keep separate fingerprints so they do not alternate and resend. Dedupe state is cached across runs (`artifacts/alert_state.json`) with a **unique cache key per run** and `restore-keys` for the previous state. The tracking issue also stores per-kind fingerprint markers so a cache miss does not resend an unchanged batch.
 
 ## Parent-merge watch
 
-Auto-detects recently merged owner reductions on the priority upstream and checks whether child proof targets have an official receipt (path on `main`, open owner PR, or live site page). Manual `parent_watch.registrations` in config (or overlay) override/add.
+For each recently merged owner reduction, the watcher reads the reduction file and enumerates its `H1`..`Hn` declarations. Each child is classified separately:
+
+- **submitted by Ilak** — that child's proof or reduction is on upstream `main`, an open upstream PR contains the file, a pending owner PR matches the child node, or a **verified** live site receipt matches author and exact path
+- **occupied by someone else** — same receipts, different author
+- **free** — no such receipt
+
+`https://lefttosolve.com/p/<problem>` is the problem page and is live whether or not a child was submitted. A page `200` is never treated as a receipt. Site receipts are accepted only from `/r/<seq>` (or the public receipt log) when handle, exact path, and live state match ([join.txt](https://lefttosolve.com/join.txt), `tools/site_batch.sh`).
+
+P0 alerts fire only for a **free** child that Ilak has already prepared (matching file on a fork branch or owner repo). Other free children are listed at lower severity. Manual `parent_watch.registrations` still override/add.
+
+When a parent is merged and a listed child is free, `prepared_submissions` (config or `LEMMAPILOT_PREPARED_SUBMISSIONS`) is opened only if submission is enabled; otherwise the run reports what would be submitted. The prepared file must exist on the head branch at the target path.
 
 ## Artifacts
 

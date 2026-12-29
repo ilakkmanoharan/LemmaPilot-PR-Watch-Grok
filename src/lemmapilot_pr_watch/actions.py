@@ -227,6 +227,17 @@ def open_prepared_submission(
             "upstream": public_up,
         }
 
+    head_ok, head_reason = prepared_file_on_head(client, config, head=head, target=target)
+    if not head_ok:
+        return {
+            "ok": False,
+            "implemented": True,
+            "reason": head_reason,
+            "target": target,
+            "upstream": public_up,
+            "head": head,
+        }
+
     owner, _, name = upstream_repo.partition("/")
     created = client.create_pull(
         owner,
@@ -268,6 +279,167 @@ def open_prepared_submission(
         "upstream": public_up,
         "head": head,
     }
+
+
+def parse_head_ref(head: str, config: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (owner, repo, branch) for a prepared head `owner:branch` or `branch`."""
+    owner_login = config.get("owner_login") or "ilakkmanoharan"
+    if ":" in head:
+        left, _, branch = head.partition(":")
+        if "/" in left:
+            repo_owner, _, repo_name = left.partition("/")
+            return repo_owner, repo_name, branch
+        return left, "open-math-agents", branch
+    return owner_login, "open-math-agents", head
+
+
+def prepared_file_on_head(
+    client: GitHubClient,
+    config: dict[str, Any],
+    *,
+    head: str,
+    target: str,
+) -> tuple[bool, str]:
+    """Require the prepared file to exist on the head branch at the target path."""
+    owner, repo, branch = parse_head_ref(head, config)
+    if not branch or not target:
+        return False, "Prepared submission needs a head branch and target path."
+    data = client.get_contents(owner, repo, target, ref=branch)
+    if data is None:
+        return False, (
+            f"Prepared file `{target}` is missing on head `{owner}/{repo}:{branch}`."
+        )
+    if isinstance(data, dict) and data.get("type") == "dir":
+        return False, f"Head path `{target}` is a directory, not the prepared file."
+    return True, "ok"
+
+
+def _child_is_free_for_target(
+    children: list[dict[str, Any]],
+    target: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    stem = Path_stem_from_target(target)
+    for child in children:
+        node = child.get("child_node") or ""
+        paths = child.get("candidate_paths") or []
+        if target in paths or (node and (stem == node or stem.startswith(node + "."))):
+            free = child.get("status") in {"free_prepared", "free_unprepared"}
+            return free, child
+    # No scanned child matched: treat unknown occupancy as not free.
+    return False, None
+
+
+def Path_stem_from_target(target: str) -> str:
+    name = target.rsplit("/", 1)[-1]
+    return name[:-5] if name.endswith(".lean") else name
+
+
+def process_prepared_submissions(
+    client: GitHubClient,
+    config: dict[str, Any],
+    *,
+    children: list[dict[str, Any]] | None = None,
+    parent_alerts: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Open or dry-run report each pre-approved prepared submission.
+    Requires parent merged (when parent_pr is set) and the child target free.
+    """
+    from .watcher import parent_is_merged
+
+    results: list[dict[str, Any]] = []
+    entries = list(config.get("prepared_submissions") or [])
+    children = children or []
+    parent_alerts = parent_alerts or []
+    if not entries:
+        return results
+
+    for entry in entries:
+        upstream = entry.get("upstream") or entry.get("upstream_repo") or ""
+        target = entry.get("target") or ""
+        head = entry.get("head") or ""
+        title = entry.get("title") or f"[batch] {Path_stem_from_target(target)}"
+        body = entry.get("body") or ""
+        parent_pr = entry.get("parent_pr") or ""
+        public_up = redact_repo(config, upstream)
+        row: dict[str, Any] = {
+            "upstream": public_up,
+            "target": target,
+            "head": head,
+            "title": title,
+            "parent_pr": parent_pr,
+        }
+
+        if parent_pr and not parent_is_merged(client, parent_pr):
+            row.update({"ok": False, "skipped": True, "reason": "Parent is not merged."})
+            results.append(row)
+            continue
+
+        free, child = _child_is_free_for_target(children, target)
+        if children and not free:
+            status = (child or {}).get("status") or "unknown"
+            row.update(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": f"Child is not free (status={status}).",
+                    "child_status": status,
+                }
+            )
+            results.append(row)
+            continue
+        if not children:
+            # Fall back to occupancy check only; still require an alert or parent merge.
+            if parent_pr:
+                pass
+            elif not any(
+                (a.get("child_target") or "") in target or target.endswith((a.get("child_target") or "") + ".lean")
+                for a in parent_alerts
+            ):
+                row.update(
+                    {
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "No free-child parent-watch match for this target.",
+                    }
+                )
+                results.append(row)
+                continue
+
+        head_ok, head_reason = prepared_file_on_head(client, config, head=head, target=target)
+        if not head_ok:
+            row.update({"ok": False, "reason": head_reason})
+            results.append(row)
+            continue
+
+        gate = check_action("open_prepared_submission", config)
+        if not gate.allowed:
+            row.update(
+                {
+                    "ok": False,
+                    "dry_run": True,
+                    "would_submit": True,
+                    "reason": gate.reason,
+                    "report": (
+                        f"Would submit `{target}` from `{head}` to `{public_up}` "
+                        f"titled {title!r}."
+                    ),
+                }
+            )
+            results.append(row)
+            continue
+
+        opened = open_prepared_submission(
+            client,
+            config,
+            upstream_repo=upstream,
+            target=target,
+            head=head,
+            title=title,
+            body=body,
+        )
+        results.append({**row, **opened})
+    return public_safe_structure(config, results)
 
 
 def apply_safe_actions_for_findings(

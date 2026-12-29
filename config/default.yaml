@@ -95,14 +95,32 @@ alerts:
 
 parent_watch:
   auto_detect_days: 14
+  max_parents: 8
+  max_parents_priority: 6
+  receipt_scan_pages: 20
+  receipt_scan_pages_priority: 4
+  prepared_branch_cap: 8
   # Manual registrations override/add to auto-detect.
-  # receipt may be a PR URL or a live site receipt URL.
+  # receipt may be an upstream PR URL or a verified site receipt URL (/r/<seq>).
+  # https://lefttosolve.com/p/<problem> is the problem page, never a receipt.
   registrations: []
   # Example:
   # - parent_pr: lefttosolve2/open-math-agents#333550
   #   child_target: proofs/wpc-yang-mills-....lean
   #   prepared: true
   #   receipt: null
+
+# Explicit pre-approved prepared submissions. Also loaded from
+# LEMMAPILOT_PREPARED_SUBMISSIONS JSON (repository variable or secret).
+# Opened only when the parent is merged, the child is free, and the file
+# exists on the head branch at the target path. Dry-run reports would-submit.
+prepared_submissions: []
+# Example:
+# - parent_pr: lefttosolve2/open-math-agents#333550
+#   upstream: lefttosolve2/open-math-agents
+#   target: proofs/example.H1.lean
+#   head: ilakkmanoharan:prepared-h1
+#   title: "[batch] example H1"
 
 discovery:
   author: ilakkmanoharan

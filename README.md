@@ -12,6 +12,7 @@ Related public register (read and link; do not duplicate): [LemmaPilot-PR-Watch]
 pip install -e ".[dev]"
 export GITHUB_TOKEN=ghp_...   # or CROSS_REPO_TOKEN for cross-repo reads
 python -m lemmapilot_pr_watch discover --mode priority --print-priority
+python -m lemmapilot_pr_watch parent-watch --read-only
 pytest -q
 ```
 

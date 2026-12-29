@@ -13,7 +13,7 @@ from typing import Any
 
 from . import __version__
 from .alerts import deliver
-from .actions import apply_safe_actions_for_findings
+from .actions import apply_safe_actions_for_findings, process_prepared_submissions
 from .classifier import sort_by_priority
 from .config import cross_repo_token, load_config, local_repo_token
 from .discovery import discover
@@ -99,9 +99,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
     # Persist only public-safe PR views in any on-disk ledger
     ledger = upsert_prs(ledger, [public_safe_pr(config, e) for e in entries])
     findings = analyze(entries, config)
-    parent_alerts = evaluate_registrations(cross_client, config)
+    parent_alerts = evaluate_registrations(cross_client, config, mode=args.mode)
+    children = list(getattr(evaluate_registrations, "last_children", []) or [])
     ledger["findings"] = public_safe_structure(config, findings)
     ledger["parent_watch"] = public_safe_structure(config, parent_alerts)
+    ledger["parent_children"] = public_safe_structure(config, children)
     ledger["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ledger["run_kind"] = args.mode
     ledger["version"] = 1
@@ -110,7 +112,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir or "artifacts")
     # Compact public artifacts only (no full bodies / private names)
     _write_public_artifact(config, _compact_snapshot(config, entries, findings, parent_alerts), artifact_dir / "snapshot.json")
-    _write_public_artifact(config, {"findings": findings, "parent_watch": parent_alerts}, artifact_dir / "findings.json")
+    _write_public_artifact(
+        config,
+        {"findings": findings, "parent_watch": parent_alerts, "parent_children": children},
+        artifact_dir / "findings.json",
+    )
 
     if args.force_ledger_write:
         save_ledger(ledger, args.ledger, only_if_changed=False)
@@ -125,6 +131,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if args.actions:
         by_key = {(p["repo"], int(p["number"])): p for p in entries}
         action_results = apply_safe_actions_for_findings(cross_client, config, findings, by_key)
+        action_results.extend(
+            process_prepared_submissions(
+                cross_client, config, children=children, parent_alerts=parent_alerts
+            )
+        )
         _write_public_artifact(config, action_results, artifact_dir / "actions.json")
 
     if args.owner_merge:
@@ -186,13 +197,23 @@ def cmd_digest(args: argparse.Namespace) -> int:
     if not args.offline:
         entries = discover(cross_client, config, priority_only=False, deep=True)
         findings = analyze(entries, config)
-        parent_alerts = evaluate_registrations(cross_client, config)
+        parent_alerts = evaluate_registrations(cross_client, config, mode="hourly")
+        children = list(getattr(evaluate_registrations, "last_children", []) or [])
         _write_public_artifact(
             config,
             _compact_snapshot(config, entries, findings, parent_alerts),
             artifact_dir / "snapshot.json",
         )
-        _write_public_artifact(config, {"findings": findings, "parent_watch": parent_alerts}, artifact_dir / "findings.json")
+        _write_public_artifact(
+            config,
+            {"findings": findings, "parent_watch": parent_alerts, "parent_children": children},
+            artifact_dir / "findings.json",
+        )
+        if args.actions:
+            prepared = process_prepared_submissions(
+                cross_client, config, children=children, parent_alerts=parent_alerts
+            )
+            _write_public_artifact(config, prepared, artifact_dir / "prepared_submissions.json")
         if args.owner_merge:
             merge_results = run_owner_merge_sweep(cross_client, config, entries, findings)
             _write_public_artifact(config, merge_results, artifact_dir / "owner_merge.json")
@@ -215,18 +236,31 @@ def cmd_digest(args: argparse.Namespace) -> int:
 def cmd_parent_watch(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     cross_client, issue_client = _clients(config)
-    alerts = evaluate_registrations(cross_client, config)
-    safe = public_safe_structure(config, alerts)
-    print(json.dumps(safe, indent=2))
-    deliver(
-        issue_client,
-        config,
-        [],
-        alerts,
-        run_kind="parent-watch",
-        write_issue=args.tracking_issue,
-        email_state_path=Path(args.artifact_dir or "artifacts") / "alert_state.json",
-    )
+    alerts = evaluate_registrations(cross_client, config, mode="hourly")
+    children = list(getattr(evaluate_registrations, "last_children", []) or [])
+    payload = {
+        "children": public_safe_structure(config, children),
+        "alerts": public_safe_structure(config, alerts),
+    }
+    print(json.dumps(payload, indent=2))
+    artifact_dir = Path(args.artifact_dir or "artifacts")
+    _write_public_artifact(config, payload, artifact_dir / "parent_watch.json")
+    if args.actions:
+        prepared = process_prepared_submissions(
+            cross_client, config, children=children, parent_alerts=alerts
+        )
+        _write_public_artifact(config, prepared, artifact_dir / "prepared_submissions.json")
+        print(json.dumps(prepared, indent=2))
+    if not args.read_only:
+        deliver(
+            issue_client,
+            config,
+            [],
+            alerts,
+            run_kind="parent-watch",
+            write_issue=args.tracking_issue,
+            email_state_path=artifact_dir / "alert_state.json",
+        )
     return 0
 
 
@@ -263,12 +297,15 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--offline", action="store_true")
     g.add_argument("--tracking-issue", action="store_true")
     g.add_argument("--owner-merge", action="store_true")
+    g.add_argument("--actions", action="store_true", help="Attempt gated prepared submissions")
     g.add_argument("--outreach-dir", default=None)
     g.set_defaults(func=cmd_digest)
 
     w = sub.add_parser("parent-watch", help="Evaluate parent-merge registrations")
     w.add_argument("--tracking-issue", action="store_true")
     w.add_argument("--artifact-dir", default="artifacts")
+    w.add_argument("--actions", action="store_true", help="Attempt gated prepared submissions")
+    w.add_argument("--read-only", action="store_true", help="Skip alert delivery writes")
     w.set_defaults(func=cmd_parent_watch)
 
     return p

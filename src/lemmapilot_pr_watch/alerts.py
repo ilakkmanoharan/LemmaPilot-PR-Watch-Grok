@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
@@ -20,7 +21,8 @@ MARKER_BEGIN = "<!-- lemmapilot-pr-watch:begin -->"
 MARKER_END = "<!-- lemmapilot-pr-watch:end -->"
 SECTION_BEGIN = "<!-- lemmapilot-section:{kind} -->"
 SECTION_END = "<!-- /lemmapilot-section:{kind} -->"
-EMAIL_FP_MARKER = "<!-- lemmapilot-email-fp:{fp} -->"
+EMAIL_FP_MARKER = "<!-- lemmapilot-email-fp:{kind}:{fp} -->"
+EMAIL_FP_RE = re.compile(r"<!-- lemmapilot-email-fp:([A-Za-z0-9_-]+):([a-f0-9]+) -->")
 ISSUE_BODY_MAX = 55_000  # leave headroom under GitHub's 65536 limit
 
 
@@ -72,7 +74,10 @@ def render_batch(
         for a in parent_alerts:
             parent_ref = redact_text(config, str(a.get("parent_ref") or ""))
             child = redact_text(config, str(a.get("child_target") or ""))
-            lines.append(f"- **P0** (`{a.get('source', 'manual')}`) parent `{parent_ref}` → child `{child}`")
+            sev = a.get("severity") or ("P0" if a.get("prepared") else "P2")
+            lines.append(
+                f"- **{sev}** (`{a.get('source', 'manual')}`) parent `{parent_ref}` → child `{child}`"
+            )
             lines.append(f"  - Blocker: {redact_text(config, a.get('blocker'))}")
             lines.append(f"  - Next: {redact_text(config, a.get('next_action'))}")
         lines.append("")
@@ -164,11 +169,17 @@ def upsert_tracking_issue(
 
     new_body = _upsert_section(prev_body or f"{MARKER_BEGIN}\n# LemmaPilot PR-Watch — active blockers\n{MARKER_END}\n", run_kind, section_body)
     if email_fp:
-        # Replace or append email fingerprint marker
-        import re
+        # Keep one fingerprint marker per run kind so priority/hourly do not clobber.
+        def _keep(match: re.Match[str]) -> str:
+            return "" if match.group(1) == run_kind else match.group(0)
 
+        new_body = EMAIL_FP_RE.sub(_keep, new_body)
+        # Drop legacy single-fp markers from earlier versions.
         new_body = re.sub(r"<!-- lemmapilot-email-fp:[a-f0-9]+ -->", "", new_body)
-        new_body = new_body.replace(MARKER_END, f"{EMAIL_FP_MARKER.format(fp=email_fp)}\n{MARKER_END}")
+        new_body = new_body.replace(
+            MARKER_END,
+            f"{EMAIL_FP_MARKER.format(kind=run_kind, fp=email_fp)}\n{MARKER_END}",
+        )
     new_body = _cap_body(new_body)
 
     if not write:
@@ -196,16 +207,33 @@ def save_email_state(path: str | Path, state: dict[str, Any]) -> None:
     p.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def fingerprints_from_issue_body(body: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in EMAIL_FP_RE.finditer(body or ""):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def last_fp_for_kind(state: dict[str, Any], run_kind: str) -> str | None:
+    by_kind = state.get("last_email_fp_by_kind") or {}
+    if isinstance(by_kind, dict) and by_kind.get(run_kind):
+        return str(by_kind.get(run_kind))
+    # Legacy single fingerprint: only reuse when the previous send was this kind.
+    if state.get("last_email_run_kind") == run_kind and state.get("last_email_fp"):
+        return str(state.get("last_email_fp"))
+    return None
+
+
 def should_send_email(
     *,
     run_kind: str,
     fp: str,
     state: dict[str, Any],
 ) -> bool:
-    """Email only when findings change, or always on daily digest."""
+    """Email only when this run kind's findings change, or always on daily digest."""
     if run_kind in {"daily", "daily-digest"}:
         return True
-    return state.get("last_email_fp") != fp
+    return last_fp_for_kind(state, run_kind) != fp
 
 
 def send_optional_email(body: str, config: dict[str, Any]) -> bool:
@@ -256,9 +284,17 @@ def deliver(
     write_job_summary(body)
     fp = batch_fingerprint(findings, parent_alerts)
 
+    # Read previous per-kind fingerprints from the tracking issue BEFORE updating it.
+    issue_fps: dict[str, str] = {}
     if write_issue:
-        # Always write the tracking issue on scheduled runs when requested —
-        # independent of actions.dry_run.
+        watch = config.get("watch_repo") or "ilakkmanoharan/LemmaPilot-PR-Watch-Grok"
+        owner, _, repo = watch.partition("/")
+        title = (config.get("alerts") or {}).get("tracking_issue_title") or "LemmaPilot PR-Watch — active blockers"
+        existing = issue_client.list_open_issues_by_title(owner, repo, title)
+        match = next((i for i in existing if i.get("title") == title), None)
+        if match:
+            full = issue_client.get(f"/repos/{owner}/{repo}/issues/{int(match['number'])}")
+            issue_fps = fingerprints_from_issue_body((full or {}).get("body") or match.get("body") or "")
         upsert_tracking_issue(
             issue_client,
             config,
@@ -270,15 +306,32 @@ def deliver(
 
     state_path = Path(email_state_path or "artifacts/alert_state.json")
     state = load_email_state(state_path)
+    by_kind = dict(state.get("last_email_fp_by_kind") or {})
+    # Tracking-issue markers survive cache misses and keep per-kind dedupe.
+    for kind, stored in issue_fps.items():
+        by_kind.setdefault(kind, stored)
+    state["last_email_fp_by_kind"] = by_kind
     if should_send_email(run_kind=run_kind, fp=fp, state=state):
         try:
             if send_optional_email(body, config):
+                by_kind[run_kind] = fp
+                state["last_email_fp_by_kind"] = by_kind
                 state["last_email_fp"] = fp
                 state["last_email_run_kind"] = run_kind
                 save_email_state(state_path, state)
         except Exception as exc:  # noqa: BLE001
             log.warning("email delivery failed: %s", exc)
     else:
-        log.info("email skipped (unchanged fingerprint; not daily digest)")
-        save_email_state(state_path, {**state, "last_seen_fp": fp})
+        log.info("email skipped (unchanged fingerprint for %s; not daily digest)", run_kind)
+        seen = dict(state.get("last_seen_fp_by_kind") or {})
+        seen[run_kind] = fp
+        save_email_state(state_path, {**state, "last_seen_fp_by_kind": seen, "last_seen_fp": fp})
+    # Always persist the latest per-kind seen fingerprint so the next cache restore updates.
+    latest = load_email_state(state_path)
+    seen = dict(latest.get("last_seen_fp_by_kind") or {})
+    seen[run_kind] = fp
+    save_email_state(
+        state_path,
+        {**latest, "last_seen_fp_by_kind": seen, "last_email_fp_by_kind": latest.get("last_email_fp_by_kind") or by_kind},
+    )
     return body

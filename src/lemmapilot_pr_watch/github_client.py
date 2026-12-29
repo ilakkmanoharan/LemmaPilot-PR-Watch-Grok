@@ -295,10 +295,57 @@ class GitHubClient:
             json_body={"sha": sha, "merge_method": merge_method},
         )
 
+    def get_contents(
+        self, owner: str, repo: str, path: str, *, ref: str = "main"
+    ) -> Any:
+        return self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
+
+    def get_file_text(
+        self, owner: str, repo: str, path: str, *, ref: str = "main"
+    ) -> str | None:
+        data = self.get_contents(owner, repo, path, ref=ref)
+        if not isinstance(data, dict) or data.get("type") == "dir":
+            return None
+        encoding = data.get("encoding")
+        content = data.get("content")
+        if encoding == "base64" and isinstance(content, str):
+            import base64
+
+            raw = base64.b64decode(content)
+            return raw.decode("utf-8", errors="replace")
+        if isinstance(content, str) and content:
+            return content
+        download = data.get("download_url")
+        if download:
+            resp = self.session.get(download, timeout=60.0)
+            if resp.status_code == 200:
+                return resp.text
+        return None
+
+    def get_tree(
+        self,
+        owner: str,
+        repo: str,
+        tree_sha: str,
+        *,
+        recursive: bool = True,
+    ) -> dict[str, Any] | None:
+        params = {"recursive": "1"} if recursive else None
+        return self.get(f"/repos/{owner}/{repo}/git/trees/{tree_sha}", params=params)
+
+    def list_branches(
+        self, owner: str, repo: str, *, max_pages: int = 2
+    ) -> list[dict[str, Any]]:
+        return [
+            b
+            for b in self.paginate(f"/repos/{owner}/{repo}/branches", max_pages=max_pages)
+            if isinstance(b, dict)
+        ]
+
     def path_occupied_on_default(
         self, owner: str, repo: str, path: str, *, ref: str = "main"
     ) -> bool:
-        data = self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
+        data = self.get_contents(owner, repo, path, ref=ref)
         return data is not None
 
     def search_code(self, query: str, *, max_pages: int = 1) -> list[dict[str, Any]]:

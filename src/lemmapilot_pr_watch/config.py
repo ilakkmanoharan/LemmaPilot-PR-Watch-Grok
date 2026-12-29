@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from copy import deepcopy
 from pathlib import Path
@@ -74,7 +75,43 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         alerts["email_enabled"] = True
         alerts["email_to_configured"] = True  # never store the address itself
 
+    config["prepared_submissions"] = load_prepared_submissions(config)
     return config
+
+
+def load_prepared_submissions(config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """
+    Explicit pre-approved prepared submissions from YAML plus optional
+    LEMMAPILOT_PREPARED_SUBMISSIONS JSON (repository variable or secret).
+    """
+    items: list[dict[str, Any]] = []
+    raw_cfg = (config or {}).get("prepared_submissions") or []
+    if isinstance(raw_cfg, list):
+        items.extend([x for x in raw_cfg if isinstance(x, dict)])
+    env_raw = os.environ.get("LEMMAPILOT_PREPARED_SUBMISSIONS", "").strip()
+    if env_raw:
+        try:
+            parsed = json.loads(env_raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed = parsed.get("submissions") or parsed.get("prepared_submissions") or []
+        if isinstance(parsed, list):
+            items.extend([x for x in parsed if isinstance(x, dict)])
+    # Deduplicate by upstream+target+head
+    seen: set[tuple[str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        key = (
+            str(item.get("upstream") or item.get("upstream_repo") or ""),
+            str(item.get("target") or ""),
+            str(item.get("head") or ""),
+        )
+        if not key[0] or not key[1] or not key[2] or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 def public_repo_list(config: dict[str, Any]) -> list[str]:

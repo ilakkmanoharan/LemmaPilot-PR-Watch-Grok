@@ -1,14 +1,13 @@
-"""Parent-merge watcher: auto-detect + manual registrations."""
+"""Parent-merge watcher: enumerate each child hypothesis and classify receipts."""
 
 from __future__ import annotations
 
 import logging
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
 
@@ -19,58 +18,318 @@ log = logging.getLogger(__name__)
 
 PR_REF = re.compile(r"^(?P<repo>[^/#]+/[^/#]+)#(?P<num>\d+)$")
 REDUCTION_PATH = re.compile(r"^reductions/(.+)\.lean$", re.I)
-CHILD_PROOF = re.compile(r"^proofs/(.+)\.lean$", re.I)
+HYP_DECL = re.compile(r"^\s*(?:def|abbrev|theorem)\s+(H\d+)\s*:", re.M)
+PROBLEM_ROOT = re.compile(r"^([^.]+)")
+RECEIPT_SEQ = re.compile(r"lefttosolve\.com/r/(\d+)", re.I)
+RECEIPT_LINE = re.compile(
+    r"^r1\s+(?P<seq>\d+)\s+(?P<ts>\S+)\s+(?P<handle>\S+)\s+(?P<path>\S+)\s+"
+    r"(?P<blob>[0-9a-f]+)\s+(?P<sha256>[0-9a-f]{64})",
+    re.I,
+)
+
+# Per-child status
+SUBMITTED_BY_OWNER = "submitted_by_owner"
+OCCUPIED_BY_OTHER = "occupied_by_other"
+FREE_PREPARED = "free_prepared"
+FREE_UNPREPARED = "free_unprepared"
+
+# Site receipt states that occupy a path. Rejected/shadow do not.
+LIVE_RECEIPT_STATES = frozenset(
+    {"queued", "checking", "accepted", "landed", "credit_held", "credit_ok", "credit_owed"}
+)
+DEAD_RECEIPT_STATES = frozenset({"rejected", "refused", "shadow", "failed"})
+
+SITE = "https://lefttosolve.com"
 
 
 @dataclass
-class ParentWatchAlert:
+class ChildStatus:
     parent_ref: str
-    parent_merged: bool
-    child_target: str
-    prepared: bool
-    has_receipt: bool
-    receipt: str | None
-    blocker: str
-    next_action: str
-    severity: str = "P0"
-    source: str = "manual"  # manual | auto
+    reduction_path: str
+    hypothesis: str
+    child_node: str
+    candidate_paths: list[str]
+    status: str
+    receipt_kind: str | None = None
+    receipt_ref: str | None = None
+    receipt_author: str | None = None
+    prepared: bool = False
+    prepared_locations: list[str] = field(default_factory=list)
+    severity: str | None = None
+    blocker: str = ""
+    next_action: str = ""
+    source: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 def parse_pr_ref(ref: str) -> tuple[str, int] | None:
-    m = PR_REF.match(ref.strip())
+    m = PR_REF.match((ref or "").strip())
     if not m:
         return None
     return m.group("repo"), int(m.group("num"))
 
 
-def live_site_receipt_ok(url: str, *, timeout: float = 20.0) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        return False
+def reduction_stem(path: str) -> str | None:
+    m = REDUCTION_PATH.match(path or "")
+    return m.group(1) if m else None
+
+
+def problem_root(stem: str) -> str:
+    m = PROBLEM_ROOT.match(stem)
+    return m.group(1) if m else stem
+
+
+def parse_hypotheses(source: str) -> list[str]:
+    """Return H1..Hn declared in a reduction file, unique and in file order."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in HYP_DECL.finditer(source or ""):
+        name = m.group(1)
+        if name not in seen:
+            seen.add(name)
+            found.append(name)
+    return found
+
+
+def child_candidate_paths(stem: str, hypothesis: str) -> list[str]:
+    node = f"{stem}.{hypothesis}"
+    return [
+        f"proofs/{node}.lean",
+        f"reductions/{node}.lean",
+        f"reductions/{node}.R1.lean",
+    ]
+
+
+def path_belongs_to_child(path: str, stem: str, hypothesis: str) -> bool:
+    """True when path is this child's proof or a further reduction of it."""
+    node = f"{stem}.{hypothesis}"
+    if path == f"proofs/{node}.lean":
+        return True
+    if path == f"reductions/{node}.lean":
+        return True
+    prefix = f"reductions/{node}."
+    return path.startswith(prefix) and path.endswith(".lean")
+
+
+def _http_json(url: str, *, timeout: float = 20.0) -> Any:
     try:
         resp = requests.get(url, timeout=timeout, allow_redirects=True)
-        return resp.status_code == 200
-    except requests.RequestException as exc:
-        log.debug("site receipt check failed: %s", exc)
-        return False
+        if resp.status_code != 200:
+            return None
+        ctype = (resp.headers.get("content-type") or "").lower()
+        text = resp.text or ""
+        if "json" not in ctype and not text.lstrip().startswith(("{", "[")):
+            return None
+        return resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        log.debug("http json failed for %s: %s", url, exc)
+        return None
 
 
-def pr_receipt_exists(client: GitHubClient, receipt: str) -> bool:
-    if not receipt:
+def wiki_problem_ids(stem: str) -> list[str]:
+    root = problem_root(stem)
+    ids = [root]
+    if "." in stem:
+        ids.append(stem.split(".", 1)[0])
+    # Collatz files use CollatzConjecture.collatz_conjecture... while the wiki
+    # problem id may be the kebab-case public slug.
+    if root.lower().startswith("collatz"):
+        ids.extend(["collatz-conjecture", "CollatzConjecture", "collatz"])
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in ids:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def fetch_wiki_problem_paths(problem_id: str) -> set[str]:
+    data = _http_json(f"https://wiki.lefttosolve.com/api/problem/{problem_id}")
+    if not isinstance(data, dict):
+        return set()
+    paths: set[str] = set()
+    for item in data.get("files") or []:
+        if isinstance(item, dict) and item.get("path"):
+            paths.add(str(item["path"]))
+    return paths
+
+
+def fetch_pending_submissions(handle: str) -> list[dict[str, Any]]:
+    data = _http_json(f"{SITE}/api/pending?handle={handle}")
+    if isinstance(data, dict):
+        return list(data.get("submissions") or [])
+    submissions: list[dict[str, Any]] = []
+    # Follow a bounded "next" cursor if the API starts paging.
+    nxt = data.get("next") if isinstance(data, dict) else None
+    pages = 1
+    while nxt and pages < 3:
+        more = _http_json(nxt if str(nxt).startswith("http") else f"{SITE}{nxt}")
+        if not isinstance(more, dict):
+            break
+        submissions.extend(more.get("submissions") or [])
+        nxt = more.get("next")
+        pages += 1
+    return submissions
+
+
+def parse_receipt_line(line: str) -> dict[str, Any] | None:
+    m = RECEIPT_LINE.match((line or "").strip())
+    if not m:
+        return None
+    return {
+        "seq": int(m.group("seq")),
+        "received_at": m.group("ts"),
+        "handle": m.group("handle"),
+        "path": m.group("path"),
+        "git_blob": m.group("blob"),
+        "sha256": m.group("sha256"),
+    }
+
+
+def fetch_site_receipt(seq: int) -> dict[str, Any] | None:
+    """Fetch /r/<seq> JSON. Page reachability alone is not a receipt."""
+    data = _http_json(f"{SITE}/r/{int(seq)}")
+    if not isinstance(data, dict):
+        return None
+    handle = data.get("handle")
+    path = data.get("path")
+    if not handle or not path:
+        parsed = parse_receipt_line(str(data.get("line") or ""))
+        if not parsed:
+            return None
+        handle = parsed["handle"]
+        path = parsed["path"]
+        data = {**parsed, **data}
+    return {
+        "seq": int(data.get("seq") or seq),
+        "handle": str(handle),
+        "path": str(path),
+        "state": data.get("state"),
+        "sha256": data.get("sha256"),
+        "received_at": data.get("receivedAt") or data.get("received_at"),
+        "submission": data.get("submission"),
+        "url": f"{SITE}/r/{int(data.get('seq') or seq)}",
+    }
+
+
+def receipt_is_live(receipt: dict[str, Any]) -> bool:
+    state = str(receipt.get("state") or "").lower()
+    if state in DEAD_RECEIPT_STATES:
         return False
-    m = re.search(r"github\.com/([^/]+)/([^/]+)/pull/(\d+)", receipt)
-    if m:
-        return client.get_pull(m.group(1), m.group(2), int(m.group(3))) is not None
-    parsed = parse_pr_ref(receipt)
-    if parsed:
-        owner, name = parsed[0].split("/", 1)
-        return client.get_pull(owner, name, parsed[1]) is not None
+    if state in LIVE_RECEIPT_STATES:
+        return True
+    # Older receipts may omit state. Confirm via the submission record when present.
+    sub = receipt.get("submission")
+    if sub:
+        url = sub if str(sub).startswith("http") else f"{SITE}{sub}"
+        data = _http_json(url)
+        if isinstance(data, dict):
+            sub_state = str(data.get("state") or "").lower()
+            if sub_state == "shadow":
+                return False
+            recs = data.get("receipts") or []
+            for item in recs:
+                if int(item.get("seq") or 0) == int(receipt.get("seq") or 0):
+                    item_state = str(item.get("state") or "").lower()
+                    if item_state in DEAD_RECEIPT_STATES:
+                        return False
+                    if item_state in LIVE_RECEIPT_STATES or sub_state == "live":
+                        return True
+            if sub_state == "live":
+                return True
+    # Unknown/missing state: do not guess.
     return False
+
+
+def load_recent_receipt_index(*, max_pages: int = 4, page_size: int = 1000) -> dict[str, list[dict[str, Any]]]:
+    """
+    Index a bounded tail of the public receipt log by exact path.
+    The unfiltered /api/receipts feed is oldest-first; walk backward from head.
+    """
+    index: dict[str, list[dict[str, Any]]] = {}
+    head_data = _http_json(f"{SITE}/api/receipts?limit=1")
+    if not isinstance(head_data, dict):
+        return index
+    head = int(((head_data.get("head") or {}).get("seq") or 0))
+    if head <= 0:
+        return index
+    remaining = max(1, int(max_pages))
+    cursor_end = head
+    while remaining > 0 and cursor_end > 0:
+        after = max(0, cursor_end - page_size)
+        page = _http_json(f"{SITE}/api/receipts?after={after}&limit={page_size}")
+        remaining -= 1
+        if not isinstance(page, dict):
+            break
+        recs = page.get("receipts") or []
+        if not recs:
+            break
+        for rec in recs:
+            parsed = parse_receipt_line(str(rec.get("line") or ""))
+            if not parsed:
+                continue
+            if parsed["seq"] <= after:
+                continue
+            index.setdefault(parsed["path"], []).append(parsed)
+        first_seq = int(recs[0].get("seq") or after)
+        if first_seq <= 1 or after == 0:
+            break
+        cursor_end = after
+    return index
+
+
+def verify_site_receipt(
+    receipt: str | None,
+    *,
+    author: str,
+    path: str,
+    pending: list[dict[str, Any]] | None = None,
+    receipt_index: dict[str, list[dict[str, Any]]] | None = None,
+    require_author: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Accept a site receipt only when /r/<seq> (or the receipt log line) matches
+    the exact path, and the live state is confirmed. A problem-page HTTP 200
+    is never a receipt. Pending PR rows are not site receipts.
+    """
+    del pending  # pending lists PR submissions, not site receipts
+    candidates: list[dict[str, Any]] = []
+
+    if receipt:
+        if "lefttosolve.com/p/" in receipt:
+            return None
+        m = RECEIPT_SEQ.search(receipt)
+        if m:
+            fetched = fetch_site_receipt(int(m.group(1)))
+            if fetched:
+                candidates.append(fetched)
+
+    indexed = list((receipt_index or {}).get(path) or [])
+    indexed.sort(key=lambda r: int(r.get("seq") or 0), reverse=True)
+    for parsed in indexed[:3]:
+        fetched = fetch_site_receipt(int(parsed["seq"]))
+        if fetched:
+            candidates.append(fetched)
+
+    for item in candidates:
+        if item.get("path") != path:
+            continue
+        if require_author and item.get("handle") != author:
+            continue
+        if not receipt_is_live(item):
+            continue
+        return {
+            "kind": "site_receipt",
+            "ref": item.get("url") or f"{SITE}/r/{item.get('seq')}",
+            "author": item.get("handle"),
+            "path": item.get("path"),
+            "seq": item.get("seq"),
+            "state": item.get("state"),
+        }
+    return None
 
 
 def has_official_receipt(
@@ -81,19 +340,19 @@ def has_official_receipt(
     upstream_repo: str | None = None,
     author: str | None = None,
 ) -> bool:
-    """
-    Official receipt = live site page for the problem, or a PR/commit on the
-    upstream that carries the child path. Reachability of an arbitrary URL is
-    not enough (DESIGN.md per-file receipt invariant).
-    """
+    """Compatibility helper. Problem-page 200 and fork PRs are never receipts."""
     if not receipt:
         return False
-
-    # Live Left to Solve site receipt — must be lefttosolve.com/p/...
     if "lefttosolve.com/p/" in receipt:
-        return live_site_receipt_ok(receipt)
-
-    # Upstream PR receipt
+        return False
+    if RECEIPT_SEQ.search(receipt or ""):
+        verified = verify_site_receipt(
+            receipt,
+            author=author or "",
+            path=child_target or "",
+            require_author=bool(author),
+        )
+        return verified is not None
     m = re.search(r"github\.com/([^/]+)/([^/]+)/pull/(\d+)", receipt)
     parsed = parse_pr_ref(receipt) if not m else None
     if m or parsed:
@@ -105,27 +364,15 @@ def has_official_receipt(
             repo_full, number = parsed
             owner, name = repo_full.split("/", 1)
         if upstream_repo and repo_full != upstream_repo:
-            return False  # fork/other-repo PR is not official upstream delivery
+            return False
         pr = client.get_pull(owner, name, number)
         if not pr:
             return False
-        if author and (pr.get("user") or {}).get("login") != author:
-            # Still OK if the PR exists upstream for the target path
-            pass
         if child_target:
             files = client.get_pull_files(owner, name, number, max_pages=3)
-            if child_target not in files and not any(
-                f.startswith(child_target.rstrip("*")) for f in files
-            ):
+            if child_target not in files:
                 return False
         return True
-
-    # Bare path occupancy on upstream main
-    if upstream_repo and child_target and not receipt.startswith("http"):
-        owner, _, name = upstream_repo.partition("/")
-        return client.path_occupied_on_default(owner, name, child_target)
-
-    # Generic HTTP-200 pages are NOT receipts
     return False
 
 
@@ -139,198 +386,566 @@ def parent_is_merged(client: GitHubClient, parent_ref: str) -> bool:
     return bool(data and data.get("merged"))
 
 
-def reduction_stem(path: str) -> str | None:
-    m = REDUCTION_PATH.match(path)
-    if not m:
-        return None
-    return m.group(1)
-
-
-def child_target_candidates(stem: str) -> list[str]:
-    """
-    Left to Solve naming: a reduction reductions/FOO.lean or reductions/FOO.R1.lean
-    has children under proofs/FOO... (hypotheses H1, H2, …).
-    """
-    return [
-        f"proofs/{stem}.",  # prefix
-        f"proofs/{stem}.H",
-        f"reductions/{stem}.H",
-    ]
-
-
-def _path_on_main(client: GitHubClient, owner: str, name: str, path: str) -> bool:
-    return client.path_occupied_on_default(owner, name, path, ref="main")
-
-
-def _any_child_on_main(client: GitHubClient, owner: str, name: str, stem: str) -> list[str]:
-    """Best-effort: search code for proof files with the reduction stem."""
-    found: list[str] = []
-    # Search API: filename stem in proofs/
-    q = f"repo:{owner}/{name} path:proofs {stem}"
-    try:
-        items = client.search_code(q, max_pages=1)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("child code search failed: %s", exc)
-        items = []
-    for it in items:
-        path = it.get("path") or ""
-        if path.startswith("proofs/") and stem in path:
-            found.append(path)
-    return found
-
-
-def _owner_open_child_pr(
-    client: GitHubClient, upstream: str, author: str, stem: str
-) -> str | None:
-    q = f"repo:{upstream} is:pr is:open author:{author} {stem}"
-    raw = client.get("/search/issues", params={"q": q, "per_page": 5})
-    if isinstance(raw, dict):
-        for item in raw.get("items") or []:
-            return f"{upstream}#{item.get('number')}"
+def _file_author_on_main(client: GitHubClient, owner: str, name: str, path: str) -> str | None:
+    text = client.get_file_text(owner, name, path, ref="main") or ""
+    credit = re.search(r"(?:Credit|Submitted-by):\s*@?([A-Za-z0-9-]+)", text[:2000], re.I)
+    if credit:
+        return credit.group(1)
+    m = re.search(r"@([A-Za-z0-9-]+)", text[:1500])
+    if m and m.group(1).lower() not in {"github", "leanprover"}:
+        return m.group(1)
+    commits = client.get(f"/repos/{owner}/{name}/commits", params={"path": path, "per_page": 5}) or []
+    if isinstance(commits, list):
+        for c in commits:
+            msg = ((c.get("commit") or {}).get("message") or "")
+            sm = re.search(r"Submitted-by:\s*@?([A-Za-z0-9-]+)", msg)
+            if sm:
+                return sm.group(1)
+            login = ((c.get("author") or {}) or {}).get("login") or ""
+            if login and "bot" not in login.lower() and login != "lefttosolve-merger":
+                return login
     return None
 
 
-def auto_detect_parent_children(
+def _open_prs_for_query(
+    client: GitHubClient,
+    upstream: str,
+    query: str,
+    *,
+    cache: dict[int, dict[str, Any]],
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Search open upstream PRs and fetch files, reusing a per-PR cache."""
+    q = f"repo:{upstream} is:pr is:open {query}"
+    raw = client.get("/search/issues", params={"q": q, "per_page": limit})
+    items = (raw.get("items") if isinstance(raw, dict) else None) or []
+    owner, _, name = upstream.partition("/")
+    out: list[dict[str, Any]] = []
+    for item in items[:limit]:
+        number = int(item.get("number") or 0)
+        if number in cache:
+            out.append(cache[number])
+            continue
+        files = client.get_pull_files(owner, name, number, max_pages=2)
+        pr = client.get_pull(owner, name, number) or item
+        row = {
+            "number": number,
+            "author": (pr.get("user") or item.get("user") or {}).get("login"),
+            "url": pr.get("html_url") or item.get("html_url"),
+            "files": files,
+        }
+        cache[number] = row
+        out.append(row)
+    return out
+
+
+def _match_open_pr(prs: list[dict[str, Any]], stem: str, hypothesis: str) -> dict[str, Any] | None:
+    for pr in prs:
+        for path in pr.get("files") or []:
+            if path_belongs_to_child(path, stem, hypothesis):
+                return {**pr, "path": path}
+    return None
+
+
+class PreparedIndex:
+    """Bounded lookup of owner fork branches and topic-repo files."""
+
+    def __init__(self, client: GitHubClient, config: dict[str, Any]) -> None:
+        self.client = client
+        self.config = config
+        self.owner = config.get("owner_login") or "ilakkmanoharan"
+        self.fork = f"{self.owner}/open-math-agents"
+        self._paths: dict[str, set[str]] = {}
+        self._defaults: dict[str, str] = {}
+        self._loaded_fork_branches = False
+        watch = config.get("parent_watch") or {}
+        self.branch_cap = int(watch.get("prepared_branch_cap") or 8)
+
+    def _default_ref(self, repo: str) -> str:
+        if repo in self._defaults:
+            return self._defaults[repo]
+        owner, _, name = repo.partition("/")
+        try:
+            meta = self.client.get_repo(owner, name) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        ref = str(meta.get("default_branch") or "main")
+        self._defaults[repo] = ref
+        return ref
+
+    def _has_path(self, repo: str, path: str, ref: str) -> bool:
+        key = f"{repo}@{ref}"
+        cached = self._paths.setdefault(key, set())
+        miss_key = f"{key}::miss"
+        misses = self._paths.setdefault(miss_key, set())
+        if path in cached:
+            return True
+        if path in misses:
+            return False
+        owner, _, name = repo.partition("/")
+        try:
+            hit = self.client.get_contents(owner, name, path, ref=ref) is not None
+        except Exception:  # noqa: BLE001
+            hit = False
+        if hit:
+            cached.add(path)
+        else:
+            misses.add(path)
+        return hit
+
+    def _fork_branches(self) -> list[str]:
+        if self._loaded_fork_branches:
+            return sorted(
+                k.split("@", 1)[1]
+                for k in self._paths
+                if k.startswith(self.fork + "@") and not k.endswith("::miss") and not k.endswith("@main")
+            )
+        self._loaded_fork_branches = True
+        owner, _, name = self.fork.partition("/")
+        refs: list[str] = []
+        try:
+            branches = self.client.list_branches(owner, name, max_pages=1)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("fork branch list failed: %s", exc)
+            branches = []
+        for br in branches:
+            ref = br.get("name") or ""
+            if not ref or ref in {"main", "master"}:
+                continue
+            refs.append(ref)
+            if len(refs) >= self.branch_cap:
+                break
+        # Seed cache keys so later lookups can iterate branch refs.
+        for ref in refs:
+            self._paths.setdefault(f"{self.fork}@{ref}", set())
+        return refs
+
+    def locations_for(self, stem: str, hypothesis: str) -> list[str]:
+        found: list[str] = []
+        candidates = child_candidate_paths(stem, hypothesis)
+        repos = [self.fork]
+        topic_hints = (
+            "yang",
+            "collatz",
+            "conjecture",
+            "lemma",
+            "evidence",
+            "open-math",
+        )
+        for r in self.config.get("owner_repos") or []:
+            low = r.lower()
+            if r not in repos and any(h in low for h in topic_hints):
+                repos.append(r)
+        repos = repos[:5]
+        for repo in repos:
+            ref = self._default_ref(repo)
+            for path in candidates:
+                if self._has_path(repo, path, ref):
+                    found.append(f"{repo}@{ref}:{path}")
+                    break
+        if found:
+            return found
+        for ref in self._fork_branches():
+            for path in candidates:
+                if self._has_path(self.fork, path, ref):
+                    found.append(f"{self.fork}@{ref}:{path}")
+                    return found
+        return found
+
+
+def classify_child(
+    client: GitHubClient,
+    config: dict[str, Any],
+    *,
+    upstream: str,
+    stem: str,
+    hypothesis: str,
+    wiki_paths: set[str],
+    pending: list[dict[str, Any]],
+    receipt_index: dict[str, list[dict[str, Any]]],
+    open_prs: list[dict[str, Any]],
+    prepared_index: PreparedIndex,
+    pr_cache: dict[int, dict[str, Any]] | None = None,
+) -> ChildStatus:
+    author = config.get("discovery", {}).get("author") or config.get("owner_login") or "ilakkmanoharan"
+    owner, _, name = upstream.partition("/")
+    paths = child_candidate_paths(stem, hypothesis)
+    node = f"{stem}.{hypothesis}"
+
+    occupied_path = None
+    occupied_author = None
+    receipt_kind = None
+    receipt_ref = None
+
+    # 1) Exact child proof/reduction on upstream main
+    main_hits = [p for p in wiki_paths if path_belongs_to_child(p, stem, hypothesis)]
+    if not main_hits:
+        for path in paths:
+            if client.get_contents(owner, name, path, ref="main") is not None:
+                main_hits.append(path)
+    if main_hits:
+        occupied_path = main_hits[0]
+        occupied_author = _file_author_on_main(client, owner, name, occupied_path)
+        receipt_kind = "upstream_main"
+        receipt_ref = f"https://github.com/{upstream}/blob/main/{occupied_path}"
+
+    # 2) Open upstream PR containing that child's file (any author).
+    # Search the child node, not only the parent stem: stem search ranks many
+    # unrelated PRs and a per_page cap can hide the real child PR.
+    if not occupied_path:
+        hit = _match_open_pr(open_prs, stem, hypothesis)
+        if not hit:
+            try:
+                child_prs = _open_prs_for_query(
+                    client,
+                    upstream,
+                    node,
+                    cache=pr_cache if pr_cache is not None else {},
+                    limit=8,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("child PR search failed for %s: %s", node, exc)
+                child_prs = []
+            hit = _match_open_pr(child_prs, stem, hypothesis)
+        if hit:
+            occupied_path = hit.get("path")
+            occupied_author = hit.get("author")
+            receipt_kind = "upstream_pr"
+            receipt_ref = hit.get("url")
+
+    # 3) Owner pending PR submission whose id is exactly this child node
+    if not occupied_path:
+        for sub in pending:
+            sid = str(sub.get("id") or "")
+            state = str(sub.get("state") or "").lower()
+            if sid == node and state not in {"rejected", "closed"}:
+                occupied_path = f"proofs/{node}.lean"
+                occupied_author = author
+                receipt_kind = "pending_pr"
+                receipt_ref = sub.get("url")
+                break
+
+    # 4) Verified live site receipt matching exact path (author distinguishes occupancy)
+    if not occupied_path:
+        for path in list(paths) + [p for p in receipt_index if path_belongs_to_child(p, stem, hypothesis)]:
+            verified = verify_site_receipt(
+                None,
+                author=author,
+                path=path,
+                receipt_index=receipt_index,
+                require_author=False,
+            )
+            if verified:
+                occupied_path = path
+                occupied_author = verified.get("author")
+                receipt_kind = "site_receipt"
+                receipt_ref = verified.get("ref")
+                break
+
+    prepared_locs: list[str] = []
+    prepared = False
+    if not occupied_path:
+        prepared_locs = prepared_index.locations_for(stem, hypothesis)
+        prepared = bool(prepared_locs)
+
+    if occupied_path and occupied_author == author:
+        status = SUBMITTED_BY_OWNER
+        severity = None
+        blocker = f"Child {node} already submitted by {author} via {receipt_kind}."
+        next_action = "No new submission. Track merge and credit only."
+    elif occupied_path:
+        status = OCCUPIED_BY_OTHER
+        severity = None
+        who = occupied_author or "another author"
+        blocker = f"Child {node} occupied on upstream by {who} ({receipt_kind})."
+        next_action = "Do not duplicate an occupied target. Record lineage if credit is missing."
+    elif prepared:
+        status = FREE_PREPARED
+        severity = "P0"
+        blocker = (
+            f"Parent reduction merged; child {node} is free and a matching prepared file "
+            f"exists ({', '.join(prepared_locs)}), with no official receipt."
+        )
+        next_action = (
+            "Submit the prepared child now if the target is still free; never duplicate. "
+            "Accept only a PR commit or a verified site receipt matching author and exact path."
+        )
+    else:
+        status = FREE_UNPREPARED
+        severity = "P2"
+        blocker = (
+            f"Parent reduction merged; child {node} is free and no prepared owner file was found."
+        )
+        next_action = "Prepare the child proof or reduction on an owner fork branch, then submit if still free."
+
+    return ChildStatus(
+        parent_ref="",
+        reduction_path=f"reductions/{stem}.lean",
+        hypothesis=hypothesis,
+        child_node=node,
+        candidate_paths=paths,
+        status=status,
+        receipt_kind=receipt_kind,
+        receipt_ref=receipt_ref,
+        receipt_author=occupied_author,
+        prepared=prepared,
+        prepared_locations=prepared_locs,
+        severity=severity,
+        blocker=blocker,
+        next_action=next_action,
+    )
+
+
+def _read_reduction_source(
+    client: GitHubClient, owner: str, name: str, path: str, pr_number: int
+) -> str:
+    text = client.get_file_text(owner, name, path, ref="main")
+    if text:
+        return text
+    pr = client.get_pull(owner, name, pr_number) or {}
+    sha = ((pr.get("merge_commit_sha") or (pr.get("head") or {}).get("sha")) or "")
+    if sha:
+        return client.get_file_text(owner, name, path, ref=sha) or ""
+    return ""
+
+
+def scan_parent_children(
     client: GitHubClient,
     config: dict[str, Any],
     *,
     days: int = 14,
+    max_parents: int = 8,
+    receipt_pages: int = 4,
 ) -> list[dict[str, Any]]:
-    """
-    Auto-detect recently merged owner reductions and whether children have receipts.
-    Manual registrations remain the override/additive source.
-    """
-    alerts: list[ParentWatchAlert] = []
+    """Enumerate children of recently merged owner reductions; bounded API use."""
     author = config.get("discovery", {}).get("author") or config.get("owner_login") or "ilakkmanoharan"
     upstreams = [
         u["repo"]
         for u in config.get("upstreams", [])
         if isinstance(u, dict) and u.get("priority") and u.get("repo")
     ]
-    if not upstreams:
-        return []
+    pending = fetch_pending_submissions(author)
+    receipt_index = load_recent_receipt_index(max_pages=receipt_pages)
+    wiki_cache: dict[str, set[str]] = {}
+    stem_pr_cache: dict[str, list[dict[str, Any]]] = {}
+    pr_cache: dict[int, dict[str, Any]] = {}
+    prepared_index = PreparedIndex(client, config)
+    results: list[dict[str, Any]] = []
 
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     for upstream in upstreams:
         owner, _, name = upstream.partition("/")
         q = f"repo:{upstream} is:pr is:merged author:{author} merged:>{since}"
-        raw = client.get("/search/issues", params={"q": q, "per_page": 30, "sort": "updated"})
+        raw = client.get("/search/issues", params={"q": q, "per_page": max_parents, "sort": "updated"})
         items = (raw.get("items") if isinstance(raw, dict) else None) or []
-        for item in items:
+        for item in items[:max_parents]:
             number = int(item.get("number") or 0)
+            parent_ref = f"{upstream}#{number}"
             try:
                 files = client.get_pull_files(owner, name, number, max_pages=2)
             except Exception as exc:  # noqa: BLE001
-                log.debug("auto parent files failed #%s: %s", number, exc)
+                log.debug("parent files failed %s: %s", parent_ref, exc)
                 continue
             reductions = [f for f in files if REDUCTION_PATH.match(f)]
-            if not reductions:
-                continue
-            parent_ref = f"{upstream}#{number}"
             for red in reductions:
                 stem = reduction_stem(red)
                 if not stem:
                     continue
-                on_main = _any_child_on_main(client, owner, name, stem)
-                owner_pr = _owner_open_child_pr(client, upstream, author, stem)
-                # Site receipt heuristic: lefttosolve.com/p/<slug> derived from stem tip
-                slug = stem.split(".")[0].replace("_", "-").lower()
-                site = f"https://lefttosolve.com/p/{slug}"
-                site_ok = live_site_receipt_ok(site)
-
-                has_receipt = bool(on_main) or site_ok
-                child_target = on_main[0] if on_main else f"proofs/{stem}.H*.lean"
-                if has_receipt:
+                source = _read_reduction_source(client, owner, name, red, number)
+                hyps = parse_hypotheses(source)
+                if not hyps:
+                    log.info("no H1..Hn declarations in %s; skipping child enumeration", red)
                     continue
-                prepared = bool(owner_pr)
-                alerts.append(
-                    ParentWatchAlert(
-                        parent_ref=parent_ref,
-                        parent_merged=True,
-                        child_target=child_target,
-                        prepared=prepared,
-                        has_receipt=False,
-                        receipt=owner_pr,
-                        blocker=(
-                            f"Parent reduction {red} in {parent_ref} merged; "
-                            f"no official child proof/receipt found for stem `{stem}`."
-                        ),
-                        next_action=(
-                            "If a child is prepared, submit now if the target is free; "
-                            "never duplicate an occupied target. Accept live site receipts."
-                            if prepared
-                            else "Prepare child proof for the free target, or record why not."
-                        ),
-                        source="auto",
+                root = problem_root(stem)
+                if root not in wiki_cache:
+                    paths: set[str] = set()
+                    for pid in wiki_problem_ids(stem):
+                        paths |= fetch_wiki_problem_paths(pid)
+                        if paths:
+                            break
+                    wiki_cache[root] = paths
+                cache_key = f"{upstream}:{stem}"
+                if cache_key not in stem_pr_cache:
+                    try:
+                        stem_pr_cache[cache_key] = _open_prs_for_query(
+                            client, upstream, stem, cache=pr_cache, limit=8
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("open PR search failed for %s: %s", stem, exc)
+                        stem_pr_cache[cache_key] = []
+                for hyp in hyps:
+                    child = classify_child(
+                        client,
+                        config,
+                        upstream=upstream,
+                        stem=stem,
+                        hypothesis=hyp,
+                        wiki_paths=wiki_cache[root],
+                        pending=pending,
+                        receipt_index=receipt_index,
+                        open_prs=stem_pr_cache[cache_key],
+                        prepared_index=prepared_index,
+                        pr_cache=pr_cache,
                     )
-                )
-    return [a.to_dict() for a in alerts]
+                    child.parent_ref = parent_ref
+                    child.reduction_path = red
+                    row = child.to_dict()
+                    row["blocker"] = redact_text(config, row.get("blocker"))
+                    row["next_action"] = redact_text(config, row.get("next_action"))
+                    results.append(row)
+    return results
+
+
+def alerts_from_children(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+    for c in children:
+        if c.get("status") not in {FREE_PREPARED, FREE_UNPREPARED}:
+            continue
+        alerts.append(
+            {
+                "parent_ref": c.get("parent_ref"),
+                "parent_merged": True,
+                "child_target": c.get("child_node"),
+                "prepared": c.get("prepared"),
+                "has_receipt": False,
+                "receipt": None,
+                "blocker": c.get("blocker"),
+                "next_action": c.get("next_action"),
+                "severity": c.get("severity") or "P2",
+                "source": c.get("source") or "auto",
+                "status": c.get("status"),
+            }
+        )
+    return alerts
+
+
+def _manual_child_occupied(
+    client: GitHubClient,
+    config: dict[str, Any],
+    *,
+    upstream: str,
+    child_target: str,
+    receipt: str | None,
+    receipt_index: dict[str, list[dict[str, Any]]],
+    pending: list[dict[str, Any]],
+) -> bool:
+    author = config.get("discovery", {}).get("author") or config.get("owner_login") or "ilakkmanoharan"
+    o, _, n = upstream.partition("/")
+    if child_target and client.get_contents(o, n, child_target, ref="main") is not None:
+        return True
+    stem = Path(child_target).stem
+    # If child_target is a full path, search open PRs for that filename.
+    if child_target:
+        q = f"repo:{upstream} is:pr is:open {Path(child_target).name}"
+        raw = client.get("/search/issues", params={"q": q, "per_page": 5})
+        items = (raw.get("items") if isinstance(raw, dict) else None) or []
+        for item in items:
+            files = client.get_pull_files(o, n, int(item.get("number") or 0), max_pages=2)
+            if child_target in files:
+                return True
+    node = Path(child_target).stem if child_target else ""
+    for sub in pending:
+        if str(sub.get("id") or "") == node and str(sub.get("state") or "").lower() != "rejected":
+            return True
+    if child_target and verify_site_receipt(
+        receipt, author=author, path=child_target, receipt_index=receipt_index
+    ):
+        return True
+    del stem
+    return False
 
 
 def evaluate_manual_registrations(
     client: GitHubClient,
     config: dict[str, Any],
+    *,
+    receipt_index: dict[str, list[dict[str, Any]]] | None = None,
+    pending: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    alerts: list[ParentWatchAlert] = []
+    """Manual rows checked per exact child path; page-200 is not a receipt."""
+    author = config.get("discovery", {}).get("author") or config.get("owner_login") or "ilakkmanoharan"
+    pending = pending if pending is not None else fetch_pending_submissions(author)
+    receipt_index = receipt_index if receipt_index is not None else {}
+    alerts: list[dict[str, Any]] = []
     for reg in config.get("parent_watch", {}).get("registrations") or []:
         parent_ref = reg.get("parent_pr") or ""
         child_target = reg.get("child_target") or ""
-        prepared = bool(reg.get("prepared"))
-        receipt = reg.get("receipt")
-        merged = parent_is_merged(client, parent_ref) if parent_ref else False
-        upstream = None
+        if not parent_is_merged(client, parent_ref):
+            continue
         parsed = parse_pr_ref(parent_ref)
-        if parsed:
-            upstream = parsed[0]
-        author = config.get("discovery", {}).get("author") or config.get("owner_login")
-        got_receipt = has_official_receipt(
-            client,
-            receipt,
-            child_target=child_target,
-            upstream_repo=upstream,
-            author=author,
-        )
-        if not merged:
-            continue
-        if got_receipt:
-            continue
-        alerts.append(
-            ParentWatchAlert(
-                parent_ref=parent_ref,
-                parent_merged=True,
+        upstream = parsed[0] if parsed else None
+        occupied = False
+        if upstream and child_target:
+            occupied = _manual_child_occupied(
+                client,
+                config,
+                upstream=upstream,
                 child_target=child_target,
-                prepared=prepared,
-                has_receipt=False,
-                receipt=receipt,
-                blocker=(
-                    f"Parent {parent_ref} merged; prepared child target "
-                    f"{child_target} has no official submission receipt."
-                    if prepared
-                    else f"Parent {parent_ref} merged but child was not marked prepared."
-                ),
-                next_action=(
-                    "Submit prepared child now if lease/target free; never duplicate."
-                    if prepared
-                    else "Prepare child branch, recheck, then submit if target free."
-                ),
-                source="manual",
+                receipt=reg.get("receipt"),
+                receipt_index=receipt_index,
+                pending=pending,
             )
+        if occupied:
+            continue
+        prepared = bool(reg.get("prepared"))
+        alerts.append(
+            {
+                "parent_ref": parent_ref,
+                "parent_merged": True,
+                "child_target": child_target,
+                "prepared": prepared,
+                "has_receipt": False,
+                "receipt": None,
+                "blocker": (
+                    f"Parent {parent_ref} merged; prepared child {child_target} has no official receipt."
+                    if prepared
+                    else f"Parent {parent_ref} merged; child {child_target} has no official receipt."
+                ),
+                "next_action": (
+                    "Submit prepared child if the target is free; never duplicate."
+                    if prepared
+                    else "Prepare child, then submit if free."
+                ),
+                "severity": "P0" if prepared else "P2",
+                "source": "manual",
+                "status": FREE_PREPARED if prepared else FREE_UNPREPARED,
+            }
         )
-    return [a.to_dict() for a in alerts]
+    return alerts
 
 
 def evaluate_registrations(
     client: GitHubClient,
     config: dict[str, Any],
+    *,
+    mode: str = "hourly",
 ) -> list[dict[str, Any]]:
-    """Manual registrations override/add; auto-detect fills gaps."""
-    manual = evaluate_manual_registrations(client, config)
-    auto = auto_detect_parent_children(
+    watch = config.get("parent_watch") or {}
+    days = int(watch.get("auto_detect_days") or 14)
+    max_parents = int(watch.get("max_parents") or 8)
+    if mode == "priority":
+        max_parents = int(watch.get("max_parents_priority") or min(max_parents, 6))
+        receipt_pages = int(watch.get("receipt_scan_pages_priority") or 4)
+    else:
+        receipt_pages = int(watch.get("receipt_scan_pages") or 12)
+    children = scan_parent_children(
         client,
         config,
-        days=int((config.get("parent_watch") or {}).get("auto_detect_days") or 14),
+        days=days,
+        max_parents=max_parents,
+        receipt_pages=receipt_pages,
     )
-    # Manual wins on same parent_ref+child_target
+    auto = alerts_from_children(children)
+    # Reuse the same receipt window for manual rows when possible.
+    receipt_index = load_recent_receipt_index(max_pages=receipt_pages) if (
+        config.get("parent_watch", {}).get("registrations")
+    ) else {}
+    pending = fetch_pending_submissions(
+        config.get("discovery", {}).get("author") or config.get("owner_login") or "ilakkmanoharan"
+    ) if (config.get("parent_watch", {}).get("registrations")) else []
+    manual = evaluate_manual_registrations(
+        client, config, receipt_index=receipt_index, pending=pending
+    )
     seen: set[tuple[str, str]] = set()
     out: list[dict[str, Any]] = []
     for a in manual + auto:
@@ -338,11 +953,12 @@ def evaluate_registrations(
         if key in seen:
             continue
         seen.add(key)
-        # Redact any accidental private material in free text
-        a["blocker"] = redact_text(config, a.get("blocker"))
-        a["next_action"] = redact_text(config, a.get("next_action"))
         out.append(a)
+    evaluate_registrations.last_children = children  # type: ignore[attr-defined]
     return out
+
+
+evaluate_registrations.last_children = []  # type: ignore[attr-defined]
 
 
 def load_prepared_map(path: str | Path | None) -> list[dict[str, Any]]:

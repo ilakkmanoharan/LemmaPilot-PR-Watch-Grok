@@ -34,6 +34,9 @@ class _DummyClient:
     def path_occupied_on_default(self, *a, **k):  # noqa: ANN001
         return False
 
+    def get_contents(self, *a, **k):  # noqa: ANN001
+        return {"type": "file", "path": "proofs/x.lean"}
+
 
 def test_forbidden_action_classes():
     cfg = load_config()
@@ -151,6 +154,93 @@ def test_open_submission_never_ok_for_noop_without_token(monkeypatch):
     assert "CROSS_REPO_TOKEN" in out["reason"]
 
 
+def test_prepared_submission_requires_file_on_head(monkeypatch):
+    from lemmapilot_pr_watch.actions import process_prepared_submissions
+
+    cfg = load_config()
+    cfg = {
+        **cfg,
+        "actions": {**cfg["actions"], "dry_run": True, "open_prepared_submission": False},
+        "prepared_submissions": [
+            {
+                "upstream": "lefttosolve2/open-math-agents",
+                "target": "proofs/demo.R1.H1.lean",
+                "head": "ilakkmanoharan:prepared-h1",
+                "title": "[batch] demo H1",
+            }
+        ],
+    }
+
+    class _Missing(_DummyClient):
+        def get_contents(self, *a, **k):  # noqa: ANN001
+            return None
+
+    children = [
+        {
+            "child_node": "demo.R1.H1",
+            "candidate_paths": ["proofs/demo.R1.H1.lean"],
+            "status": "free_prepared",
+        }
+    ]
+    out = process_prepared_submissions(_Missing(), cfg, children=children)
+    assert out and out[0]["ok"] is False
+    assert "missing" in out[0]["reason"].lower()
+
+
+def test_prepared_submission_dry_run_reports_would_submit():
+    from lemmapilot_pr_watch.actions import process_prepared_submissions
+
+    cfg = load_config()
+    cfg = {
+        **cfg,
+        "prepared_submissions": [
+            {
+                "upstream": "lefttosolve2/open-math-agents",
+                "target": "proofs/demo.R1.H1.lean",
+                "head": "ilakkmanoharan:prepared-h1",
+                "title": "[batch] demo H1",
+            }
+        ],
+    }
+    children = [
+        {
+            "child_node": "demo.R1.H1",
+            "candidate_paths": ["proofs/demo.R1.H1.lean"],
+            "status": "free_prepared",
+        }
+    ]
+    out = process_prepared_submissions(_DummyClient(), cfg, children=children)
+    assert out and out[0].get("would_submit") is True
+    assert out[0]["ok"] is False
+    assert "Would submit" in out[0]["report"]
+
+
+def test_occupied_child_does_not_open_prepared():
+    from lemmapilot_pr_watch.actions import process_prepared_submissions
+
+    cfg = load_config()
+    cfg = {
+        **cfg,
+        "prepared_submissions": [
+            {
+                "upstream": "lefttosolve2/open-math-agents",
+                "target": "proofs/demo.R1.H1.lean",
+                "head": "ilakkmanoharan:prepared-h1",
+            }
+        ],
+    }
+    children = [
+        {
+            "child_node": "demo.R1.H1",
+            "candidate_paths": ["proofs/demo.R1.H1.lean"],
+            "status": "occupied_by_other",
+        }
+    ]
+    out = process_prepared_submissions(_DummyClient(), cfg, children=children)
+    assert out and out[0].get("skipped")
+    assert "not free" in out[0]["reason"]
+
+
 def test_occupied_target_refused(monkeypatch):
     cfg = load_config()
     cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "open_prepared_submission": True}}
@@ -198,9 +288,18 @@ def test_outreach_never_auto_sends(tmp_path):
 
 def test_email_dedupe_skips_unchanged_priority():
     fp = batch_fingerprint([{"kind": "a", "repo": "r", "number": 1, "blocker": "b"}], [])
-    assert should_send_email(run_kind="priority", fp=fp, state={"last_email_fp": fp}) is False
+    assert should_send_email(run_kind="priority", fp=fp, state={"last_email_fp_by_kind": {"priority": fp}}) is False
     assert should_send_email(run_kind="priority", fp=fp, state={}) is True
-    assert should_send_email(run_kind="daily-digest", fp=fp, state={"last_email_fp": fp}) is True
+    assert should_send_email(run_kind="daily-digest", fp=fp, state={"last_email_fp_by_kind": {"priority": fp}}) is True
+    # Priority and hourly must not share one fingerprint slot.
+    assert (
+        should_send_email(
+            run_kind="priority",
+            fp=fp,
+            state={"last_email_fp_by_kind": {"hourly": fp}, "last_email_fp": fp, "last_email_run_kind": "hourly"},
+        )
+        is True
+    )
 
 
 def test_mark_pr_ready_uses_graphql_and_verifies():

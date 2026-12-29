@@ -32,8 +32,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: artifacts/alert_state.json
-          key: alert-state-${{ github.repository }}
+          key: alert-state-${{ github.repository }}-${{ github.run_id }}
           restore-keys: |
+            alert-state-${{ github.repository }}-
             alert-state-
 
       - name: Full discover + readiness + parent watch
@@ -52,6 +53,7 @@ jobs:
           LEMMAPILOT_REFRESH_STALE: ${{ vars.LEMMAPILOT_REFRESH_STALE || 'false' }}
           LEMMAPILOT_OPEN_SUBMISSION: ${{ vars.LEMMAPILOT_OPEN_SUBMISSION || 'false' }}
           LEMMAPILOT_OWNER_MERGE_SWEEP: ${{ vars.LEMMAPILOT_OWNER_MERGE_SWEEP || 'false' }}
+          LEMMAPILOT_PREPARED_SUBMISSIONS: ${{ vars.LEMMAPILOT_PREPARED_SUBMISSIONS || secrets.LEMMAPILOT_PREPARED_SUBMISSIONS }}
         run: |
           mkdir -p artifacts
           python -m lemmapilot_pr_watch discover \
