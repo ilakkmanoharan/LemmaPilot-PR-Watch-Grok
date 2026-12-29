@@ -1,16 +1,12 @@
 # Frequent priority watch for Yang–Mills / BSD / Collatz and draft readiness.
-# GitHub-hosted cron minimum is every 5 minutes; that is a platform limitation.
+# GitHub-hosted cron minimum is every 5 minutes (platform limitation).
+# Priority mode scans only the priority upstream to stay within API budget.
 name: Priority watch
 
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
-  push:
-    paths:
-      - "src/lemmapilot_pr_watch/**"
-      - "config/**"
-      - ".github/workflows/priority-watch.yml"
 
 permissions:
   contents: read
@@ -19,12 +15,12 @@ permissions:
 
 concurrency:
   group: lemmapilot-priority-watch
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   priority:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
@@ -35,9 +31,20 @@ jobs:
       - name: Install package
         run: pip install -e ".[dev]"
 
-      - name: Priority discover (dry-run actions)
+      - name: Restore alert state
+        uses: actions/cache@v4
+        with:
+          path: artifacts/alert_state.json
+          key: alert-state-${{ github.repository }}
+          restore-keys: |
+            alert-state-
+
+      - name: Priority discover
         env:
-          GITHUB_TOKEN: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+          # Local token for tracking issues in this repo
+          GITHUB_TOKEN: ${{ github.token }}
+          # Cross-repo token must be exported under this name (not only remapped)
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
           PRIVATE_WATCH_REPOS: ${{ secrets.PRIVATE_WATCH_REPOS }}
           ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
           ALERT_SMTP_HOST: ${{ secrets.ALERT_SMTP_HOST }}
@@ -45,18 +52,27 @@ jobs:
           ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
           ALERT_SMTP_PASSWORD: ${{ secrets.ALERT_SMTP_PASSWORD }}
           ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
-          LEMMAPILOT_DRY_RUN: "true"
+          LEMMAPILOT_DRY_RUN: ${{ vars.LEMMAPILOT_DRY_RUN || 'true' }}
+          LEMMAPILOT_MARK_DRAFT_READY: ${{ vars.LEMMAPILOT_MARK_DRAFT_READY || 'false' }}
+          LEMMAPILOT_REFRESH_STALE: ${{ vars.LEMMAPILOT_REFRESH_STALE || 'false' }}
+          LEMMAPILOT_OPEN_SUBMISSION: ${{ vars.LEMMAPILOT_OPEN_SUBMISSION || 'false' }}
         run: |
+          mkdir -p artifacts
           python -m lemmapilot_pr_watch discover \
             --mode priority \
             --artifact-dir artifacts \
             --print-priority \
             --tracking-issue \
-            --outreach-dir artifacts/outreach
+            --actions
 
-      - name: Upload artifacts (avoid ledger git churn)
+      - name: Upload compact artifacts
         uses: actions/upload-artifact@v4
         with:
           name: priority-watch-${{ github.run_id }}
-          path: artifacts/
-          retention-days: 14
+          path: |
+            artifacts/snapshot.json
+            artifacts/findings.json
+            artifacts/actions.json
+            artifacts/alert_state.json
+          if-no-files-found: ignore
+          retention-days: 7

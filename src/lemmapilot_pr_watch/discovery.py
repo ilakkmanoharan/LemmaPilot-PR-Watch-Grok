@@ -96,15 +96,21 @@ def _merger_verdict(comments: list[dict[str, Any]]) -> str | None:
 
 
 def _ci_summary(check_runs: list[dict[str, Any]], status: dict[str, Any] | None) -> dict[str, Any]:
-    conclusions = [c.get("conclusion") for c in check_runs if c.get("status") == "completed"]
+    """Combine check-runs and commit statuses conservatively (any failure/pending wins)."""
     failing = [c.get("name") for c in check_runs if c.get("conclusion") in {"failure", "timed_out", "cancelled"}]
     pending = [c.get("name") for c in check_runs if c.get("status") != "completed"]
+    conclusions = [c.get("conclusion") for c in check_runs if c.get("status") == "completed"]
     combined = (status or {}).get("state") if status else None
-    if failing:
+    # Commit statuses: failure/error/pending must not be ignored when checks look green.
+    if combined in {"failure", "error"}:
+        failing = list(failing) + ["combined-status"]
+    if combined == "pending":
+        pending = list(pending) + ["combined-status"]
+    if failing or combined in {"failure", "error"}:
         state = "failure"
-    elif pending:
+    elif pending or combined == "pending":
         state = "pending"
-    elif conclusions:
+    elif conclusions or combined == "success":
         state = "success"
     else:
         state = combined or "unknown"
@@ -118,11 +124,13 @@ def enrich_pr(
     item: dict[str, Any],
     *,
     deep: bool = True,
+    files_only: bool = False,
 ) -> dict[str, Any]:
     """Normalize a search/list PR into a ledger entry.
 
     Always fetches pull metadata (draft/mergeable) when possible. Deep mode also
-    loads files, comments, reviews and CI (rate-limit heavy).
+    loads files, comments, reviews and CI (rate-limit heavy). `files_only` fetches
+    paths for classification without comments/CI.
     """
     owner, name = _split_repo(repo)
     number = int(item.get("number") or 0)
@@ -130,14 +138,14 @@ def enrich_pr(
     public_repo = redact_repo(config, repo)
 
     # Search results are issue-shaped; pull endpoint has mergeability / draft.
+    # Private repos may be fetched for monitoring but must never be emitted publicly.
     detail = item
-    if not private:
-        try:
-            pulled = client.get_pull(owner, name, number)
-            if pulled:
-                detail = pulled
-        except Exception as exc:  # noqa: BLE001
-            log.debug("pull meta fetch failed for %s#%s: %s", public_repo, number, exc)
+    try:
+        pulled = client.get_pull(owner, name, number)
+        if pulled:
+            detail = pulled
+    except Exception as exc:  # noqa: BLE001
+        log.debug("pull meta fetch failed for %s#%s: %s", public_repo, number, exc)
 
     head = detail.get("head") or {}
     base = detail.get("base") or {}
@@ -147,11 +155,13 @@ def enrich_pr(
     reviews: list[dict[str, Any]] = []
     ci: dict[str, Any] = {"state": "unknown"}
 
-    if deep and not private and head_sha:
+    need_files = deep or files_only
+    if need_files and head_sha:
         try:
             files = client.get_pull_files(owner, name, number)
         except Exception as exc:  # noqa: BLE001
             log.debug("files fetch failed for %s#%s: %s", public_repo, number, exc)
+    if deep and head_sha:
         try:
             comments = client.get_issue_comments(owner, name, number)
         except Exception as exc:  # noqa: BLE001
@@ -167,10 +177,16 @@ def enrich_pr(
         except Exception as exc:  # noqa: BLE001
             log.debug("CI fetch failed for %s#%s: %s", public_repo, number, exc)
 
+    head_repo_full = None
+    if isinstance(head.get("repo"), dict):
+        head_repo_full = head["repo"].get("full_name")
+
+    # Keep the real repo name in memory for actions; redact only when emitting
+    # public artifacts/logs/issues (see privacy.public_safe_pr).
     entry = {
-        "repo": public_repo,
+        "repo": repo,
         "number": number,
-        "url": detail.get("html_url") or item.get("html_url") or f"https://github.com/{public_repo}/pull/{number}",
+        "url": detail.get("html_url") or item.get("html_url") or f"https://github.com/{repo}/pull/{number}",
         "title": detail.get("title") or item.get("title") or "",
         "body": (detail.get("body") or item.get("body") or "")[:4000],
         "author": ((detail.get("user") or item.get("user") or {}).get("login")),
@@ -181,6 +197,7 @@ def enrich_pr(
         "mergeable_state": detail.get("mergeable_state"),
         "head_ref": head.get("ref") or "",
         "head_sha": head_sha,
+        "head_repo": head_repo_full,
         "base_ref": base.get("ref") or "",
         "files": files,
         "labels": [
@@ -304,10 +321,11 @@ def discover(
                     if tag.is_priority:
                         entry = enrich_pr(client, config, repo, item, deep=True)
                     else:
-                        entry = enrich_pr(client, config, repo, item, deep=False)
-                        if entry.get("is_draft"):
+                        # Fetch paths before excluding — priority may appear only in filenames.
+                        entry = enrich_pr(client, config, repo, item, deep=False, files_only=True)
+                        if entry.get("is_priority") or entry.get("is_draft"):
                             entry = enrich_pr(client, config, repo, item, deep=True)
-                        elif not entry.get("is_priority"):
+                        else:
                             continue
                     if not entry.get("is_priority") and not entry.get("is_draft"):
                         continue

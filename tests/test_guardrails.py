@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from lemmapilot_pr_watch.actions import mark_draft_ready, open_prepared_submission, refresh_stale_branch
+from lemmapilot_pr_watch.actions import (
+    apply_safe_actions_for_findings,
+    is_batch_pr,
+    mark_draft_ready,
+    open_prepared_submission,
+    refresh_stale_branch,
+)
+from lemmapilot_pr_watch.alerts import batch_fingerprint, should_send_email
 from lemmapilot_pr_watch.config import load_config
 from lemmapilot_pr_watch.guardrails import FORBIDDEN_ACTIONS, check_action
 from lemmapilot_pr_watch.outreach import draft_maintainer_message, write_drafts
@@ -12,8 +19,20 @@ class _DummyClient:
     def mark_pr_ready(self, *a, **k):  # noqa: ANN001
         raise AssertionError("should not be called in dry-run")
 
-    def merge_upstream_into_head(self, *a, **k):  # noqa: ANN001
+    def update_pr_branch_with_sha(self, *a, **k):  # noqa: ANN001
         raise AssertionError("should not be called in dry-run")
+
+    def update_pr_branch(self, *a, **k):  # noqa: ANN001
+        raise AssertionError("should not be called in dry-run")
+
+    def create_pull(self, *a, **k):  # noqa: ANN001
+        raise AssertionError("should not be called in dry-run")
+
+    def get(self, *a, **k):  # noqa: ANN001
+        return {"total_count": 0, "items": []}
+
+    def path_occupied_on_default(self, *a, **k):  # noqa: ANN001
+        return False
 
 
 def test_forbidden_action_classes():
@@ -54,15 +73,101 @@ def test_dry_run_blocks_writes():
     assert out["ok"] is False
     assert out.get("dry_run") is True
     out2 = refresh_stale_branch(
-        client, cfg, "lefttosolve2/open-math-agents", head_ref="x", base_ref="main"
+        client,
+        cfg,
+        "lefttosolve2/open-math-agents",
+        number=999,
+        pr={"title": "x", "head_ref": "x", "head_sha": "abc"},
     )
     assert out2["ok"] is False
 
 
-def test_occupied_target_refused():
+def test_batch_pr_not_refreshed():
+    cfg = load_config()
+    cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "refresh_stale_branch": True}}
+    client = _DummyClient()
+    pr = {"title": "[batch] Two reductions", "head_ref": "b", "head_sha": "abc"}
+    assert is_batch_pr(pr)
+    out = refresh_stale_branch(
+        client, cfg, "lefttosolve2/open-math-agents", number=305626, pr=pr, refreshed_heads=set()
+    )
+    assert out.get("skipped")
+    assert "batch" in out["reason"].lower()
+
+
+def test_one_refresh_per_head():
+    cfg = load_config()
+    cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "refresh_stale_branch": True}}
+
+    class _Once:
+        def update_pr_branch_with_sha(self, *a, **k):  # noqa: ANN001
+            return {"message": "ok"}
+
+        def get_pull(self, *a, **k):  # noqa: ANN001
+            return {"mergeable_state": "clean", "head": {"sha": "new"}}
+
+    heads: set[str] = set()
+    client = _Once()
+    pr = {"title": "stale", "head_ref": "feature", "head_sha": "abc"}
+    r1 = refresh_stale_branch(
+        client, cfg, "lefttosolve2/open-math-agents", number=1, pr=pr, refreshed_heads=heads
+    )
+    r2 = refresh_stale_branch(
+        client, cfg, "lefttosolve2/open-math-agents", number=2, pr=pr, refreshed_heads=heads
+    )
+    assert r1["ok"] is True
+    assert r2.get("skipped")
+
+
+def test_ci_failing_does_not_refresh():
+    cfg = load_config()
+    cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "refresh_stale_branch": True}}
+    findings = [
+        {
+            "kind": "ci_failing",
+            "repo": "lefttosolve2/open-math-agents",
+            "number": 1,
+            "protected": False,
+        }
+    ]
+    results = apply_safe_actions_for_findings(_DummyClient(), cfg, findings, {})
+    assert results[0].get("skipped")
+
+
+def test_open_submission_never_ok_for_noop_without_token(monkeypatch):
     cfg = load_config()
     cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "open_prepared_submission": True}}
-    out = open_prepared_submission(cfg, target="proofs/x.lean", prepared_branch="b", occupied=True)
+    monkeypatch.delenv("CROSS_REPO_TOKEN", raising=False)
+    monkeypatch.delenv("LEMMAPILOT_CROSS_REPO_TOKEN", raising=False)
+    out = open_prepared_submission(
+        _DummyClient(),
+        cfg,
+        upstream_repo="lefttosolve2/open-math-agents",
+        target="proofs/x.lean",
+        head="ilakkmanoharan:prepared",
+        title="[batch] x",
+    )
+    assert out["ok"] is False
+    assert "CROSS_REPO_TOKEN" in out["reason"]
+
+
+def test_occupied_target_refused(monkeypatch):
+    cfg = load_config()
+    cfg = {**cfg, "actions": {**cfg["actions"], "dry_run": False, "open_prepared_submission": True}}
+    monkeypatch.setenv("CROSS_REPO_TOKEN", "fake")
+
+    class _Occ(_DummyClient):
+        def path_occupied_on_default(self, *a, **k):  # noqa: ANN001
+            return True
+
+    out = open_prepared_submission(
+        _Occ(),
+        cfg,
+        upstream_repo="lefttosolve2/open-math-agents",
+        target="proofs/x.lean",
+        head="ilakkmanoharan:prepared",
+        title="x",
+    )
     assert out["ok"] is False
     assert "occupied" in out["reason"].lower()
 
@@ -70,9 +175,83 @@ def test_occupied_target_refused():
 def test_outreach_never_auto_sends(tmp_path):
     cfg = load_config()
     assert cfg["outreach"]["auto_send"] is False
-    paths = write_drafts([{"severity": "P0", "repo": "a/b", "number": 1, "priority_tag": "bsd", "blocker": "x", "next_action": "y"}], tmp_path, cfg)
+    paths = write_drafts(
+        [
+            {
+                "severity": "P0",
+                "repo": "a/b",
+                "number": 1,
+                "priority_tag": "bsd",
+                "blocker": "x",
+                "next_action": "y",
+            }
+        ],
+        tmp_path,
+        cfg,
+    )
     text = paths["maintainer"].read_text(encoding="utf-8")
     assert "DRAFT" in text
     assert "NOT been sent" in text
     msg = draft_maintainer_message([])
     assert "DRAFT" in msg
+
+
+def test_email_dedupe_skips_unchanged_priority():
+    fp = batch_fingerprint([{"kind": "a", "repo": "r", "number": 1, "blocker": "b"}], [])
+    assert should_send_email(run_kind="priority", fp=fp, state={"last_email_fp": fp}) is False
+    assert should_send_email(run_kind="priority", fp=fp, state={}) is True
+    assert should_send_email(run_kind="daily-digest", fp=fp, state={"last_email_fp": fp}) is True
+
+
+def test_mark_pr_ready_uses_graphql_and_verifies():
+    from lemmapilot_pr_watch.github_client import GitHubClient
+
+    calls: list[str] = []
+
+    class _Sess:
+        headers: dict = {}
+
+        def request(self, method, url, params=None, json=None, timeout=60):  # noqa: ANN001
+            class R:
+                status_code = 200
+                content = b"{}"
+                text = "{}"
+                headers = {}
+
+                def json(self):
+                    if "/pulls/" in url and method == "GET":
+                        return {"draft": False, "number": 1}
+                    return {}
+
+            return R()
+
+        def post(self, url, json=None, timeout=60):  # noqa: ANN001
+            calls.append(json.get("query", "") if json else "")
+
+            class R:
+                status_code = 200
+                text = "{}"
+                headers = {}
+
+                def json(self_inner):
+                    q = (json or {}).get("query", "")
+                    if "markPullRequestReadyForReview" in q:
+                        return {
+                            "data": {
+                                "markPullRequestReadyForReview": {
+                                    "pullRequest": {"number": 1, "isDraft": False, "url": "u"}
+                                }
+                            }
+                        }
+                    return {
+                        "data": {
+                            "repository": {"pullRequest": {"id": "PR_kw", "isDraft": True}}
+                        }
+                    }
+
+            return R()
+
+    client = GitHubClient(token="x", session=_Sess(), respect_rate_limit=False)
+    out = client.mark_pr_ready("o", "r", 1)
+    assert out["verified_draft"] is False
+    assert any("markPullRequestReadyForReview" in q for q in calls)

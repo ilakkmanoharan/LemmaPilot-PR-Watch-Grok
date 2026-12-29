@@ -75,24 +75,30 @@ slas:
 
 actions:
   # All write actions are off by default (dry-run).
+  # Override via repository variables: LEMMAPILOT_DRY_RUN, LEMMAPILOT_MARK_DRAFT_READY,
+  # LEMMAPILOT_REFRESH_STALE, LEMMAPILOT_OPEN_SUBMISSION, LEMMAPILOT_OWNER_MERGE_SWEEP.
   dry_run: true
   mark_draft_ready: false
   refresh_stale_branch: false
   open_prepared_submission: false
+  owner_merge_sweep: false
 
 alerts:
   tracking_issue_title: "LemmaPilot PR-Watch — active blockers"
   tracking_issue_labels:
     - pr-watch
     - automation
-  email_enabled: false  # set true only when ALERT_EMAIL_TO secret is configured
+  email_enabled: false  # auto-enabled when ALERT_EMAIL_TO + SMTP secrets exist
   persist_until_resolved: true
+  # Tracking issue writes are NOT gated by actions.dry_run.
+  issue_writes_ignore_dry_run: true
 
 parent_watch:
-  # Registered parent→child maps (extend as children are prepared).
+  auto_detect_days: 14
+  # Manual registrations override/add to auto-detect.
   # receipt may be a PR URL or a live site receipt URL.
   registrations: []
-  # Example shape (kept empty by default; populate via private config or workflow input):
+  # Example:
   # - parent_pr: lefttosolve2/open-math-agents#333550
   #   child_target: proofs/wpc-yang-mills-....lean
   #   prepared: true

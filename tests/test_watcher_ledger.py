@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from lemmapilot_pr_watch.ledger import content_hash, load_ledger, save_ledger, upsert_prs
-from lemmapilot_pr_watch.watcher import parse_pr_ref
+from lemmapilot_pr_watch.watcher import has_official_receipt, parse_pr_ref, reduction_stem
 
 
 def test_parse_pr_ref():
@@ -12,6 +12,52 @@ def test_parse_pr_ref():
         333550,
     )
     assert parse_pr_ref("bad") is None
+
+
+def test_reduction_stem():
+    assert reduction_stem("reductions/wpc-yang-mills.R1.lean") == "wpc-yang-mills.R1"
+    assert reduction_stem("proofs/x.lean") is None
+
+
+def test_generic_http_200_is_not_receipt():
+    class _C:
+        def get_pull(self, *a, **k):  # noqa: ANN001
+            return None
+
+        def get_pull_files(self, *a, **k):  # noqa: ANN001
+            return []
+
+        def path_occupied_on_default(self, *a, **k):  # noqa: ANN001
+            return False
+
+    assert (
+        has_official_receipt(
+            _C(),
+            "https://example.com/anything",
+            child_target="proofs/x.lean",
+            upstream_repo="lefttosolve2/open-math-agents",
+        )
+        is False
+    )
+
+
+def test_fork_pr_url_is_not_upstream_receipt():
+    class _C:
+        def get_pull(self, owner, repo, number):  # noqa: ANN001
+            return {"user": {"login": "ilakkmanoharan"}}
+
+        def get_pull_files(self, *a, **k):  # noqa: ANN001
+            return ["proofs/x.lean"]
+
+    assert (
+        has_official_receipt(
+            _C(),
+            "https://github.com/ilakkmanoharan/open-math-agents/pull/66",
+            child_target="proofs/x.lean",
+            upstream_repo="lefttosolve2/open-math-agents",
+        )
+        is False
+    )
 
 
 def test_ledger_only_writes_on_change(tmp_path):

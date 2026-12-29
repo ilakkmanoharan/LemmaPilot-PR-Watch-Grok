@@ -94,3 +94,19 @@ def test_analyze_orders_p0_first():
     findings = analyze(prs, cfg)
     assert findings
     assert findings[0]["severity"] in {"P0", "P1"}
+
+
+def test_ci_summary_respects_combined_status_failure():
+    from lemmapilot_pr_watch.discovery import _ci_summary
+
+    checks = [{"name": "lint", "status": "completed", "conclusion": "success"}]
+    summary = _ci_summary(checks, {"state": "failure"})
+    assert summary["state"] == "failure"
+
+
+def test_ci_summary_pending_combined():
+    from lemmapilot_pr_watch.discovery import _ci_summary
+
+    checks = [{"name": "lint", "status": "completed", "conclusion": "success"}]
+    summary = _ci_summary(checks, {"state": "pending"})
+    assert summary["state"] == "pending"

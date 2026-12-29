@@ -6,65 +6,84 @@ This repository is the public home for LemmaPilot PR-Watch. Workflows run on **s
 
 1. Open **Settings → Actions → General** and allow GitHub Actions workflows.
 2. Ensure **Actions permissions** can create issues (for the deduplicated tracking issue).
-3. Merge (or enable on the PR branch) the workflows under `.github/workflows/`:
-   - `priority-watch.yml` — every **5 minutes** (GitHub cron minimum; platform limitation)
-   - `hourly-scan.yml` — hourly full scan + parent-merge watch
+3. Merge the workflows under `.github/workflows/`:
+   - `priority-watch.yml` — every **5 minutes** (GitHub cron minimum; platform limitation). Scans only the priority upstream (`lefttosolve2/open-math-agents`) to stay within API rate limits.
+   - `hourly-scan.yml` — hourly full scan + parent-merge watch + optional owner merge sweep
    - `daily-digest.yml` — daily digest (~08:00 America/Chicago / 14:00 UTC CST anchor)
    - `ci.yml` — unit tests on push/PR
 
-Scheduled workflows only run on the default branch after merge.
+Scheduled workflows only run on the default branch after merge. Live watch workflows do **not** run on branch pushes (CI tests still do).
+
+Concurrency groups use `cancel-in-progress: false` so an in-progress run is not cancelled mid-write.
 
 ## Required and optional secrets
 
 | Secret | Required? | Purpose |
 |---|---|---|
-| `GITHUB_TOKEN` | Automatic | Read this repo; write tracking issues when `issues: write` is granted. **Cannot** write to other repositories. |
-| `CROSS_REPO_TOKEN` | Recommended | Fine-grained or classic PAT (or GitHub App token) with `pull_requests: read` (and `write` only if enabling safe actions) on `lefttosolve2/open-math-agents` and other watched public repos. Used instead of `GITHUB_TOKEN` for cross-repo discovery when set. |
-| `PRIVATE_WATCH_REPOS` | Optional | Comma-separated private repo slugs for monitoring. **Never** commit these names; the automation redacts them from public logs, issues and commits. |
-| `ALERT_EMAIL_TO` | Optional | Alert recipient. Configured only via secrets — not stored in public config. |
-| `ALERT_SMTP_HOST` | Optional | SMTP host for the email channel. |
-| `ALERT_SMTP_PORT` | Optional | SMTP port (default 587). |
-| `ALERT_SMTP_USER` | Optional | SMTP username. |
-| `ALERT_SMTP_PASSWORD` | Optional | SMTP password. |
-| `ALERT_EMAIL_FROM` | Optional | From address (defaults to SMTP user). |
+| `GITHUB_TOKEN` | Automatic (`github.token`) | Write the tracking issue **in this repo**. Workflows set `GITHUB_TOKEN: ${{ github.token }}` separately from the cross-repo token. |
+| `CROSS_REPO_TOKEN` | Recommended | Fine-grained PAT (or GitHub App installation token) exported as env `CROSS_REPO_TOKEN`. Used for discovery and write actions on other repositories. **Must keep this name** — do not only remap it onto `GITHUB_TOKEN`, or cross-repo checks that look for `CROSS_REPO_TOKEN` will fail. |
+| `PRIVATE_WATCH_REPOS` | Optional | Comma-separated private repo slugs for monitoring. **Never** commit these names. The automation redacts names, PR URLs and titles from logs, job summaries, tracking issues, artifacts and outreach. |
+| `ALERT_EMAIL_TO` | Optional | Alert recipient (secret only). |
+| `ALERT_SMTP_HOST` / `ALERT_SMTP_PORT` / `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` / `ALERT_EMAIL_FROM` | Optional | SMTP channel. Email enables automatically when `ALERT_EMAIL_TO` + host + user are present. |
 
 ### Why `CROSS_REPO_TOKEN`?
 
-The default Actions `GITHUB_TOKEN` is scoped to **this** repository. Discovery of PRs on `lefttosolve2/open-math-agents` and other upstreams needs a token that can read those repos. Opening prepared upstream submissions (when explicitly enabled) also requires write scope on the target — never rely on `GITHUB_TOKEN` for that.
+Default Actions `github.token` is scoped to **this** repository. Discovery and actions on `lefttosolve2/open-math-agents` need a token that can read (and optionally write) those repos. Suggested fine-grained scopes: Pull requests read (write only if enabling actions); Contents read; Metadata read.
 
-Suggested fine-grained PAT scopes:
+## Repository variables (enable actions without code changes)
 
-- Read access to public upstreams and owner forks listed in `config/default.yaml`
-- Contents: read; Pull requests: read (add write only when enabling actions)
-- Metadata: read
+All writes default to **dry-run**. Set repository **Variables** (Settings → Secrets and variables → Actions → Variables):
 
-## Enabling safe actions (off by default)
+| Variable | Default | Effect |
+|---|---|---|
+| `LEMMAPILOT_DRY_RUN` | `true` | When `false`, allow enabled write actions |
+| `LEMMAPILOT_MARK_DRAFT_READY` | `false` | Mark ready drafts non-draft (GraphQL `markPullRequestReadyForReview`, verified) |
+| `LEMMAPILOT_REFRESH_STALE` | `false` | Refresh stale/behind PRs via update-branch (fork heads supported); skips `[batch]` PRs; one refresh per head; not for bare CI failures |
+| `LEMMAPILOT_OPEN_SUBMISSION` | `false` | Open a prepared upstream PR after occupancy check (requires `CROSS_REPO_TOKEN`); verifies by read-back |
+| `LEMMAPILOT_OWNER_MERGE_SWEEP` | `false` | Merge Ilak's own PRs in **non-fork owner repos only** when all gates pass (see below) |
 
-All writes are **dry-run** unless you opt in:
+**Never enabled:** force-push, altering mathematics, faking proofs, suppressing `sorryAx`, relabeling `verify`, bypassing leases, duplicating an occupied target, touching `#235868`, merging on upstream repos or into forks of upstream projects.
 
-| Environment / config | Effect |
-|---|---|
-| `actions.dry_run: true` (default) | No writes |
-| `LEMMAPILOT_DRY_RUN=false` | Allow writes when action flags are on |
-| `LEMMAPILOT_MARK_DRAFT_READY=true` | Mark ready drafts non-draft |
-| `LEMMAPILOT_REFRESH_STALE=true` | Merge upstream `main` into stale heads (merge commit only) |
-| `LEMMAPILOT_OPEN_SUBMISSION=true` | Hook for prepared upstream submission (needs `CROSS_REPO_TOKEN`) |
+### Owner merge sweep gates
 
-**Never enabled by this automation:** force-push, altering mathematics, faking proofs, suppressing `sorryAx`, relabeling `verify`, bypassing leases, duplicating an occupied target, or touching protected PR `#235868`.
+When `LEMMAPILOT_OWNER_MERGE_SWEEP=true` and dry-run is off, a PR merges only if:
+
+- non-draft; targets the repo default branch; mergeable on recheck
+- no failing/pending/cancelled checks (or body records verification if no CI)
+- Codex review summary completed on the current head SHA with no unresolved findings
+- no changes-requested reviews; not a stacked component / stack root with dependents
+- no hold/review-only wording
+- no mirrored copy in another repo with unresolved findings
+- merge commit pinned to head SHA, then read back
+
+Private owner repos may be included only via `PRIVATE_WATCH_REPOS` and are redacted from all public outputs.
+
+## Alerts
+
+- One batched alert per run with exact blocker and next action.
+- **Tracking issue** in this repo is created/updated on scheduled runs even when action dry-run is on (uses `github.token`). Sections per run kind (`priority` / `hourly` / `daily-digest` / `parent-watch`) so runs do not clobber each other. Body size is capped.
+- **Email** sends only when the finding fingerprint changes, or on the daily digest — never every 5 minutes. Dedupe state is cached across runs (`artifacts/alert_state.json` via Actions cache).
+
+## Parent-merge watch
+
+Auto-detects recently merged owner reductions on the priority upstream and checks whether child proof targets have an official receipt (path on `main`, open owner PR, or live site page). Manual `parent_watch.registrations` in config (or overlay) override/add.
+
+## Artifacts
+
+Workflows upload **compact** redacted JSON only (`snapshot.json`, `findings.json`, …) — not full PR bodies. Private repo names/URLs/titles are stripped before upload.
 
 ## Local run
 
 ```bash
 pip install -e ".[dev]"
-export GITHUB_TOKEN=...          # or CROSS_REPO_TOKEN
-python -m lemmapilot_pr_watch discover --mode priority --print-priority
+export GITHUB_TOKEN=...          # this repo / fallback
+export CROSS_REPO_TOKEN=...      # cross-repo reads/writes
+python -m lemmapilot_pr_watch discover --mode priority --print-priority --tracking-issue
 pytest -q
 ```
 
-Ledger output defaults to `artifacts/` (upload as a workflow artifact). Committing `state/ledger.json` on every run is avoided; use `--force-ledger-write` only when intentionally persisting a public-safe snapshot.
-
 ## Public-repo constraints
 
-- No personal email addresses, private repository names, tokens, or private research in commits, issues, or logs.
-- Outreach and X posts are **drafts only** (`artifacts/outreach/`); never sent automatically.
-- Related public register (read/link, do not duplicate): [LemmaPilot-PR-Watch](https://github.com/ilakkmanoharan/LemmaPilot-PR-Watch).
+- No personal email addresses, private repository names, tokens, or private research in commits, issues, logs or artifacts.
+- Outreach and X posts are **drafts only**; never sent automatically.
+- Related public register: [LemmaPilot-PR-Watch](https://github.com/ilakkmanoharan/LemmaPilot-PR-Watch).

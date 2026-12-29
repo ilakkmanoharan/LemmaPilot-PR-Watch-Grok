@@ -28,7 +28,7 @@ Setup, secrets and how to enable Actions: **[docs/SETUP.md](docs/SETUP.md)**.
 
 Alerts: one batch per run via Actions job summary and a single deduplicated tracking issue. Optional email uses repository secrets only. Ledger snapshots prefer **artifacts** over committing churn every run.
 
-Safe actions (mark draft ready, merge-refresh stale branches, open prepared submissions) are **off by default** (`dry_run: true`). Default `GITHUB_TOKEN` cannot write other repos — configure `CROSS_REPO_TOKEN` (see SETUP).
+Safe actions (mark draft ready via GraphQL, update-branch refresh for fork heads, open prepared submissions, owner merge sweep) are **off by default**. Enable them with repository **variables** without a code change; still default dry-run. Export `CROSS_REPO_TOKEN` under that name (see SETUP). Tracking issues use `github.token`; private repos are redacted from all public outputs.
 
 **Hard guardrails:** never force-push, alter mathematics, fake proofs, suppress `sorryAx`, relabel `verify`, bypass leases, duplicate an occupied target, or touch `#235868`. Outreach/X posts are drafts only.
 

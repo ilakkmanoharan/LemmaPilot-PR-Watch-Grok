@@ -22,6 +22,17 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def _env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return None
+    if raw.lower() in {"1", "true", "yes", "on"}:
+        return True
+    if raw.lower() in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     """Load YAML config, optionally overlaying CONFIG_PATH env and private secret lists."""
     cfg_path = Path(path or os.environ.get("LEMMAPILOT_CONFIG", DEFAULT_CONFIG_PATH))
@@ -42,21 +53,26 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     else:
         config["_private_watch_repos"] = []
 
-    # Action overrides from environment (explicit opt-in).
+    # Action overrides from repository variables / env (explicit opt-in; default dry-run).
     actions = config.setdefault("actions", {})
-    if os.environ.get("LEMMAPILOT_DRY_RUN", "").lower() in {"0", "false", "no"}:
-        actions["dry_run"] = False
-    if os.environ.get("LEMMAPILOT_MARK_DRAFT_READY", "").lower() in {"1", "true", "yes"}:
-        actions["mark_draft_ready"] = True
-    if os.environ.get("LEMMAPILOT_REFRESH_STALE", "").lower() in {"1", "true", "yes"}:
-        actions["refresh_stale_branch"] = True
-    if os.environ.get("LEMMAPILOT_OPEN_SUBMISSION", "").lower() in {"1", "true", "yes"}:
-        actions["open_prepared_submission"] = True
+    dry = _env_bool("LEMMAPILOT_DRY_RUN")
+    if dry is not None:
+        actions["dry_run"] = dry
+    for env_name, key in (
+        ("LEMMAPILOT_MARK_DRAFT_READY", "mark_draft_ready"),
+        ("LEMMAPILOT_REFRESH_STALE", "refresh_stale_branch"),
+        ("LEMMAPILOT_OPEN_SUBMISSION", "open_prepared_submission"),
+        ("LEMMAPILOT_OWNER_MERGE_SWEEP", "owner_merge_sweep"),
+    ):
+        val = _env_bool(env_name)
+        if val is not None:
+            actions[key] = val
 
     alerts = config.setdefault("alerts", {})
-    if os.environ.get("ALERT_EMAIL_TO"):
+    # Enable email automatically when the required secrets exist.
+    if os.environ.get("ALERT_EMAIL_TO") and os.environ.get("ALERT_SMTP_HOST") and os.environ.get("ALERT_SMTP_USER"):
         alerts["email_enabled"] = True
-        alerts["email_to_configured"] = True  # never store the address itself in public fields
+        alerts["email_to_configured"] = True  # never store the address itself
 
     return config
 
@@ -68,7 +84,6 @@ def public_repo_list(config: dict[str, Any]) -> list[str]:
         if isinstance(item, dict) and item.get("repo"):
             repos.append(item["repo"])
     repos.extend(config.get("owner_repos", []))
-    # Deduplicate preserving order
     seen: set[str] = set()
     out: list[str] = []
     for r in repos:
@@ -84,11 +99,56 @@ def all_watch_repos(config: dict[str, Any]) -> list[str]:
 
 
 def is_private_repo(config: dict[str, Any], repo: str) -> bool:
-    return repo in set(config.get("_private_watch_repos") or [])
+    from .privacy import is_private_repo as _is
+
+    return _is(config, repo)
 
 
 def redact_repo(config: dict[str, Any], repo: str) -> str:
-    """Replace private repo names before writing to public logs/issues/commits."""
-    if is_private_repo(config, repo):
-        return "<private-repo>"
-    return repo
+    from .privacy import redact_repo as _redact
+
+    return _redact(config, repo)
+
+
+def fork_repos(config: dict[str, Any]) -> set[str]:
+    """Owner forks of upstream projects — never merge-sweep these as owner repos."""
+    forks: set[str] = set()
+    owner = config.get("owner_login") or "ilakkmanoharan"
+    for u in config.get("upstreams", []) or []:
+        if not isinstance(u, dict) or not u.get("repo"):
+            continue
+        _, _, name = u["repo"].partition("/")
+        forks.add(f"{owner}/{name}")
+    # Explicit known forks from owner_repos naming
+    for r in config.get("owner_repos") or []:
+        if r.endswith(
+            (
+                "/open-math-agents",
+                "/mathlib4",
+                "/formal-conjectures",
+                "/formal-papers-2026",
+                "/cslib-frontier",
+                "/TauCetiRoadmap",
+            )
+        ):
+            forks.add(r)
+    return forks
+
+
+def non_fork_owner_repos(config: dict[str, Any]) -> list[str]:
+    forks = fork_repos(config)
+    return [r for r in (config.get("owner_repos") or []) if r not in forks]
+
+
+def cross_repo_token() -> str | None:
+    """Token for reading/writing other repositories (secret name CROSS_REPO_TOKEN)."""
+    return (
+        os.environ.get("CROSS_REPO_TOKEN")
+        or os.environ.get("LEMMAPILOT_CROSS_REPO_TOKEN")
+        or None
+    )
+
+
+def local_repo_token() -> str | None:
+    """Token for this watch repository (issues). Prefer github.token / GITHUB_TOKEN."""
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or cross_repo_token()

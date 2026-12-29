@@ -70,6 +70,7 @@ def check_action(
         "mark_draft_ready": "mark_draft_ready",
         "refresh_stale_branch": "refresh_stale_branch",
         "open_prepared_submission": "open_prepared_submission",
+        "owner_merge_sweep": "owner_merge_sweep",
     }
     required = flag_map.get(action)
     if required and not actions_cfg.get(required):
