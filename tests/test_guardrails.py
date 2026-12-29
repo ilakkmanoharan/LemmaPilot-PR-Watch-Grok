@@ -352,58 +352,21 @@ def test_email_dedupe_skips_unchanged_priority():
     )
 
 
-def test_mark_pr_ready_uses_graphql_and_verifies():
+def test_mark_pr_ready_is_disabled_before_any_network_call():
+    from unittest.mock import Mock
     from lemmapilot_pr_watch.github_client import GitHubClient
 
-    calls: list[str] = []
-
-    class _Sess:
-        headers: dict = {}
-
-        def request(self, method, url, params=None, json=None, timeout=60):  # noqa: ANN001
-            class R:
-                status_code = 200
-                content = b"{}"
-                text = "{}"
-                headers = {}
-
-                def json(self):
-                    if "/pulls/" in url and method == "GET":
-                        return {"draft": False, "number": 1}
-                    return {}
-
-            return R()
-
-        def post(self, url, json=None, timeout=60):  # noqa: ANN001
-            calls.append(json.get("query", "") if json else "")
-
-            class R:
-                status_code = 200
-                text = "{}"
-                headers = {}
-
-                def json(self_inner):
-                    q = (json or {}).get("query", "")
-                    if "markPullRequestReadyForReview" in q:
-                        return {
-                            "data": {
-                                "markPullRequestReadyForReview": {
-                                    "pullRequest": {"number": 1, "isDraft": False, "url": "u"}
-                                }
-                            }
-                        }
-                    return {
-                        "data": {
-                            "repository": {"pullRequest": {"id": "PR_kw", "isDraft": True}}
-                        }
-                    }
-
-            return R()
-
-    client = GitHubClient(token="x", session=_Sess(), respect_rate_limit=False, allow_writes=True)
-    out = client.mark_pr_ready("o", "r", 1)
-    assert out["verified_draft"] is False
-    assert any("markPullRequestReadyForReview" in q for q in calls)
+    session = Mock()
+    session.headers = {}
+    client = GitHubClient(token="x", session=session, respect_rate_limit=False, allow_writes=True)
+    try:
+        client.mark_pr_ready("o", "r", 1)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("observer promoted a PR")
+    session.post.assert_not_called()
+    session.request.assert_not_called()
 
 
 def test_all_variable_overrides_cannot_activate_central_worker_actions():

@@ -17,7 +17,7 @@ from .actions import apply_safe_actions_for_findings, process_prepared_submissio
 from .classifier import sort_by_priority
 from .config import cross_repo_token, load_config, local_repo_token
 from .discovery import discover
-from .github_client import GitHubClient
+from .github_client import GitHubClient, LOCAL_WATCH_REPO
 from .ledger import content_hash, load_ledger, save_ledger, upsert_prs
 from .owner_merge import run_owner_merge_sweep
 from .outreach import write_drafts
@@ -46,12 +46,13 @@ def _clients(config: dict[str, Any], *, allow_writes: bool = True) -> tuple[GitH
         redact_config=config,
     )
     cross = cross_repo_token() or local_repo_token()
-    local = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    local = os.environ.get("GITHUB_TOKEN")
+    local_issue_allowed = allow_writes and bool(local) and config.get("watch_repo") == LOCAL_WATCH_REPO
     # Prepared submission metadata belongs to the private central worker;
     # it must not become a public report or artifact.
     config["prepared_submissions"] = []
     return (GitHubClient(token=cross, allow_writes=False, **kwargs),
-            GitHubClient(token=local, allow_writes=allow_writes and bool(local), **kwargs))
+            GitHubClient(token=local, allow_writes=local_issue_allowed, **kwargs))
 
 
 def _write_public_artifact(config: dict[str, Any], data: Any, path: Path) -> None:

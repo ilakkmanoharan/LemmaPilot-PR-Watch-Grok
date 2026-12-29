@@ -143,6 +143,8 @@ class _ChildClient:
         return f"Credit: @{author}\n"
 
     def get(self, *a, **k):  # noqa: ANN001
+        if a and a[0] == "/search/issues":
+            return {"items": [], "total_count": 0, "incomplete_results": False}
         return []
 
 
