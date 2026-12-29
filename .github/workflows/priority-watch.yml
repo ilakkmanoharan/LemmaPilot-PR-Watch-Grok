@@ -53,19 +53,13 @@ jobs:
           ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
           ALERT_SMTP_PASSWORD: ${{ secrets.ALERT_SMTP_PASSWORD }}
           ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
-          LEMMAPILOT_DRY_RUN: ${{ vars.LEMMAPILOT_DRY_RUN || 'true' }}
-          LEMMAPILOT_MARK_DRAFT_READY: ${{ vars.LEMMAPILOT_MARK_DRAFT_READY || 'false' }}
-          LEMMAPILOT_REFRESH_STALE: ${{ vars.LEMMAPILOT_REFRESH_STALE || 'false' }}
-          LEMMAPILOT_OPEN_SUBMISSION: ${{ vars.LEMMAPILOT_OPEN_SUBMISSION || 'false' }}
-          LEMMAPILOT_PREPARED_SUBMISSIONS: ${{ vars.LEMMAPILOT_PREPARED_SUBMISSIONS || secrets.LEMMAPILOT_PREPARED_SUBMISSIONS }}
         run: |
           mkdir -p artifacts
           python -m lemmapilot_pr_watch discover \
             --mode priority \
             --artifact-dir artifacts \
             --print-priority \
-            --tracking-issue \
-            --actions
+            --tracking-issue
 
       - name: Upload compact artifacts
         uses: actions/upload-artifact@v4
@@ -74,7 +68,6 @@ jobs:
           path: |
             artifacts/snapshot.json
             artifacts/findings.json
-            artifacts/actions.json
             artifacts/alert_state.json
           if-no-files-found: ignore
           retention-days: 7

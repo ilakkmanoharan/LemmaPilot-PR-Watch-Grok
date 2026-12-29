@@ -241,7 +241,7 @@ class HandoffSafety(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 self.assertFalse(receipt(c))
 
-    def test_actions_default_dry_run_but_opt_in_allows_gate(self):
+    def test_actions_default_dry_run_and_opt_in_cannot_open_gate(self):
         cfg = copy.deepcopy(self.config)
         self.assertFalse(check_action("refresh_stale_branch", cfg).allowed)
         cfg["actions"].update(
@@ -250,7 +250,8 @@ class HandoffSafety(unittest.TestCase):
             open_prepared_submission=True,
             owner_merge_sweep=True,
         )
-        self.assertTrue(check_action("refresh_stale_branch", cfg).allowed)
+        for action in ("refresh_stale_branch", "open_prepared_submission", "owner_merge_sweep", "mark_draft_ready"):
+            self.assertFalse(check_action(action, cfg).allowed)
         # Without opt-in live validation / token, writes still refuse safely.
         c = Mock()
         self.assertFalse(refresh_stale_branch(c, self.config, UP, number=42)["ok"])
@@ -408,6 +409,21 @@ class HandoffSafety(unittest.TestCase):
             self.assertIn("cron:", source)
             self.assertNotIn("if: ${{ false }}", source)
             self.assertIn("secrets.", source)
+            self.assertNotIn("pull-requests: write", source)
+            self.assertNotIn("LEMMAPILOT_PREPARED_SUBMISSIONS", source)
+            self.assertNotIn("--actions", source)
+            self.assertNotIn("--owner-merge", source)
+
+    def test_cli_cross_repo_client_read_only_and_prepared_metadata_not_used(self):
+        from lemmapilot_pr_watch.cli import _clients
+        cfg = copy.deepcopy(self.config)
+        cfg["actions"].update(dry_run=False, open_prepared_submission=True)
+        cfg["prepared_submissions"] = [{"target": "private sentinel"}]
+        with patch.dict("os.environ", {"CROSS_REPO_TOKEN": "test-cross", "GITHUB_TOKEN": "test-local"}):
+            cross, local = _clients(cfg)
+            self.assertFalse(cross.allow_writes)
+            self.assertTrue(local.allow_writes)
+            self.assertEqual(cfg["prepared_submissions"], [])
 
 
 if __name__ == "__main__":

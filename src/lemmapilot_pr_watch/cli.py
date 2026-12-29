@@ -36,20 +36,22 @@ def _setup_logging(verbose: bool) -> None:
 def _clients(config: dict[str, Any], *, allow_writes: bool = True) -> tuple[GitHubClient, GitHubClient]:
     """Return (cross_repo_client, issue_client).
 
-    Writes stay allowlisted in the client and gated by dry-run / action flags.
-    Tracking-issue updates use the local client; cross-repo actions need
-    CROSS_REPO_TOKEN plus an explicit action opt-in.
+    This observer cannot mutate other repositories, regardless of configuration.
+    Only the explicitly scoped local token may update its own tracking issue.
     """
     disc = config.get("discovery") or {}
     kwargs = dict(
         respect_rate_limit=bool(disc.get("respect_rate_limit", True)),
         pause_seconds=float(disc.get("rate_limit_pause_seconds") or 2),
         redact_config=config,
-        allow_writes=allow_writes,
     )
     cross = cross_repo_token() or local_repo_token()
-    local = local_repo_token() or cross
-    return GitHubClient(token=cross, **kwargs), GitHubClient(token=local, **kwargs)
+    local = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    # Prepared submission metadata belongs to the private central worker;
+    # it must not become a public report or artifact.
+    config["prepared_submissions"] = []
+    return (GitHubClient(token=cross, allow_writes=False, **kwargs),
+            GitHubClient(token=local, allow_writes=allow_writes and bool(local), **kwargs))
 
 
 def _write_public_artifact(config: dict[str, Any], data: Any, path: Path) -> None:

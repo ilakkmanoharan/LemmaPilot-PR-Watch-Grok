@@ -8,7 +8,7 @@ This repository is the public home for LemmaPilot PR-Watch. Workflows run on **s
 2. Ensure **Actions permissions** can create issues (for the deduplicated tracking issue).
 3. Merge the workflows under `.github/workflows/`:
    - `priority-watch.yml` — every **5 minutes** (GitHub cron minimum; platform limitation). Scans only the priority upstream (`lefttosolve2/open-math-agents`) to stay within API rate limits.
-   - `hourly-scan.yml` — hourly full scan + parent-merge watch + optional owner merge sweep
+   - `hourly-scan.yml` — hourly full scan + parent-merge watch (observation only)
    - `daily-digest.yml` — daily digest (~08:00 America/Chicago / 14:00 UTC CST anchor)
    - `ci.yml` — unit tests on push/PR
 
@@ -21,7 +21,7 @@ Concurrency groups use `cancel-in-progress: false` so an in-progress run is not 
 | Secret | Required? | Purpose |
 |---|---|---|
 | `GITHUB_TOKEN` | Automatic (`github.token`) | Write the tracking issue **in this repo**. Workflows set `GITHUB_TOKEN: ${{ github.token }}` separately from the cross-repo token. |
-| `CROSS_REPO_TOKEN` | Recommended | Fine-grained PAT (or GitHub App installation token) exported as env `CROSS_REPO_TOKEN`. Used for discovery and write actions on other repositories. **Must keep this name** — do not only remap it onto `GITHUB_TOKEN`, or cross-repo checks that look for `CROSS_REPO_TOKEN` will fail. |
+| `CROSS_REPO_TOKEN` | Recommended | Fine-grained PAT (or GitHub App installation token) exported as env `CROSS_REPO_TOKEN`. Used for discovery only; the observer client refuses mutation. **Must keep this name** — do not only remap it onto `GITHUB_TOKEN`, or cross-repo checks that look for `CROSS_REPO_TOKEN` will fail. |
 | `PRIVATE_WATCH_REPOS` | Optional | Comma-separated private repo slugs for monitoring. **Never** commit these names. The automation redacts names, PR URLs and titles from logs, job summaries, tracking issues, artifacts and outreach. |
 | `ALERT_EMAIL_TO` | Optional | Alert recipient (secret only). |
 | `ALERT_SMTP_HOST` / `ALERT_SMTP_PORT` / `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` / `ALERT_EMAIL_FROM` | Optional | SMTP channel. Email enables automatically when `ALERT_EMAIL_TO` + host + user are present. |
@@ -30,7 +30,19 @@ Concurrency groups use `cancel-in-progress: false` so an in-progress run is not 
 
 Default Actions `github.token` is scoped to **this** repository. Discovery and actions on `lefttosolve2/open-math-agents` need a token that can read (and optionally write) those repos. Suggested fine-grained scopes: Pull requests read (write only if enabling actions); Contents read; Metadata read.
 
-## Repository variables (enable actions without code changes)
+## Single central writer — current policy
+
+The scheduled public workflows are observers, not a delivery or merge worker.
+All four cross-repo action classes are hard-disabled by the policy guard and
+the cross-repo client is read-only, even when old variables are set. The
+scheduled workflows neither accept prepared-submission variables/secrets nor
+invoke action/merge commands. Use the existing central hourly worker for exact
+eligible official delivery, review-aware owner merges and private prepared
+metadata. The historical implementation and tests below explain why flags or
+hash checks alone cannot authorize official delivery. The local tracking issue
+is distinct and uses only the local token.
+
+## Repository variables (historical implementation; cross-repo overrides disabled)
 
 All writes default to **dry-run**. Set repository **Variables** (Settings → Secrets and variables → Actions → Variables):
 
