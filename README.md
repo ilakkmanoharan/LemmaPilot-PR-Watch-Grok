@@ -1,49 +1,64 @@
 # LemmaPilot-PR-Watch-Grok
 
-Public design and documentation home for **LemmaPilot-PR-Watch-Police-Automation** (Ilakkuvaselvi Manoharan, `@ilakkmanoharan`).
+Public home for **LemmaPilot-PR-Watch-Police-Automation** (Ilakkuvaselvi Manoharan, `@ilakkmanoharan`).
 
-This repository documents the workflow, batching rules, compliance checks, CI and attestation plan, incident review and approval-gated outreach drafts. **The automation is not implemented yet.** No emails, PR comments or X posts have been sent from this work.
+This repository holds the design, governing workflow copies, and the **first working automation**: priority classification (Yang–Mills / BSD / Collatz), PR discovery and ledger, parent-merge watch, readiness checks, batched alerts, dry-run safe actions, and draft-only outreach.
 
-Related public register (read and link; do not duplicate here): [LemmaPilot-PR-Watch](https://github.com/ilakkmanoharan/LemmaPilot-PR-Watch).
+Related public register (read and link; do not duplicate): [LemmaPilot-PR-Watch](https://github.com/ilakkmanoharan/LemmaPilot-PR-Watch).
 
-## Start here
+## Quick start
+
+```bash
+pip install -e ".[dev]"
+export GITHUB_TOKEN=ghp_...   # or CROSS_REPO_TOKEN for cross-repo reads
+python -m lemmapilot_pr_watch discover --mode priority --print-priority
+python -m lemmapilot_pr_watch parent-watch --read-only
+pytest -q
+```
+
+Setup, secrets and how to enable Actions: **[docs/SETUP.md](docs/SETUP.md)**.
+
+## What runs
+
+| Workflow | Cadence | Role |
+|---|---|---|
+| `priority-watch.yml` | Every 5 minutes (GitHub cron minimum) | Priority PRs + draft readiness |
+| `hourly-scan.yml` | Hourly | Full scan, readiness, parent-merge watch |
+| `daily-digest.yml` | Daily ~08:00 CST | Digest + outreach drafts |
+| `ci.yml` | Push / PR | Unit tests |
+
+Alerts: one batch per run via Actions job summary and a single deduplicated tracking issue. Optional email uses repository secrets only. Ledger snapshots prefer **artifacts** over committing churn every run.
+
+Safe actions (mark draft ready via GraphQL, update-branch refresh for fork heads, open prepared submissions, owner merge sweep) are **off by default**. The owner authorized the scheduled pipeline to run on **2026-12-29**; writes stay dry-run unless repository **variables** explicitly opt in. Export `CROSS_REPO_TOKEN` under that name (see SETUP). Tracking issues use `github.token`. Public exports use a fail-closed allowlist; private repo names never enter this observer's scan set.
+
+Readiness includes a configurable accompanying-paper check for research PRs (local title/body/files only). Exact receipt identity and stronger merge/submission gates are documented in [docs/SETUP.md](docs/SETUP.md).
+
+**Hard guardrails:** never force-push, alter mathematics, fake proofs, suppress `sorryAx`, relabel `verify`, bypass leases, duplicate an occupied target, or touch `#235868`. Outreach/X posts are drafts only.
+
+## Package layout
+
+```text
+config/default.yaml          # patterns, repos, SLAs, action flags
+src/lemmapilot_pr_watch/     # classifier, discovery, ledger, readiness, watcher, alerts, actions
+tests/                       # fixtures for classifier, readiness, guardrails
+.github/workflows/           # priority / hourly / daily / ci
+state/                       # optional public-safe ledger snapshot
+docs/SETUP.md                # secrets and enablement
+```
+
+## Design docs
 
 | Document | Description |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Full design in one file |
 | [AGENTS.md](AGENTS.md) | Entry points for agents |
 | [docs/README.md](docs/README.md) | Topic index for the split docs |
-
-## Design by topic
-
-| Document | Description |
-|---|---|
-| [docs/01-workflow-and-flowchart.md](docs/01-workflow-and-flowchart.md) | Executive summary, research hierarchy, Mermaid flowchart and states |
-| [docs/02-specifications-and-data-model.md](docs/02-specifications-and-data-model.md) | Public-safe data model, workers, cadence and SLAs |
-| [docs/03-batching-and-research-rules.md](docs/03-batching-and-research-rules.md) | Official batch paths, reconciled rules and unified workflow v1.0 |
-| [docs/04-compliance-checker.md](docs/04-compliance-checker.md) | Read-only compliance checks and policy inventory |
-| [docs/05-ci-and-attestation.md](docs/05-ci-and-attestation.md) | Publication attestation and zero-cost CI plan |
-| [docs/06-incident-log.md](docs/06-incident-log.md) | Eight credit and delivery incident cases |
-| [docs/07-outreach-drafts.md](docs/07-outreach-drafts.md) | Maintainer and X drafts — **not sent** |
-| [docs/08-implementation-plan.md](docs/08-implementation-plan.md) | Repository placement decision and phased plan |
-
-## Governing workflow (copied)
-
-Copied unmodified from [UniversalProbabilisticStateAssignmentModel/research/workflow](https://github.com/ilakkmanoharan/UniversalProbabilisticStateAssignmentModel/tree/main/research/workflow). Source commit and sibling notes: [research/workflow/SOURCE.md](research/workflow/SOURCE.md).
-
-| Document | Description |
-|---|---|
-| [research/workflow/FLOWCHART.md](research/workflow/FLOWCHART.md) | Unified workflow v1.0 flowchart |
-| [research/workflow/RULEBOOK.md](research/workflow/RULEBOOK.md) | Unified rulebook v1.0 |
-| [research/workflow/AGENTS.md](research/workflow/AGENTS.md) | Sibling workflow agent instructions |
-| [research/workflow/SPECIFICATION.md](research/workflow/SPECIFICATION.md) | Sibling specification |
-| [research/workflow/README.md](research/workflow/README.md) | Sibling workflow package overview |
-| [research/workflow/RELEASE.md](research/workflow/RELEASE.md) | Sibling offline-suite release note |
-| [research/workflow/DEPLOYMENT.md](research/workflow/DEPLOYMENT.md) | Sibling deployment note |
-| [research/workflow/ROUTING_PUBLIC.json](research/workflow/ROUTING_PUBLIC.json) | Public routing inventory |
+| [docs/SETUP.md](docs/SETUP.md) | Secrets, Actions, local run |
+| [research/workflow/FLOWCHART.md](research/workflow/FLOWCHART.md) | Governing unified workflow v1.0 |
+| [research/workflow/RULEBOOK.md](research/workflow/RULEBOOK.md) | Governing unified rulebook v1.0 |
 
 ## Public-repo constraints
 
-- Documentation only in this pass: no automation implementation and no GitHub Actions workflows added here.
-- No personal email addresses, private repository names, tokens, private prompts or unreleased research.
-- Outreach texts under [docs/07-outreach-drafts.md](docs/07-outreach-drafts.md) are drafts for Ilak's approval only.
+- No personal email addresses, private repository names, tokens, private prompts or unreleased research in this public repository.
+- Private-repo monitoring, if used, is configured via the `PRIVATE_WATCH_REPOS` secret and redacted from public logs, issues and commits.
+- Outreach texts under [docs/07-outreach-drafts.md](docs/07-outreach-drafts.md) and generated `artifacts/outreach/` drafts require Ilak's approval before anything is sent.

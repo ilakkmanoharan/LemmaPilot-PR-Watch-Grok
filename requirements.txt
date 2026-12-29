@@ -1,0 +1,6 @@
+# Runtime dependencies (also declared in pyproject.toml)
+PyYAML>=6.0
+requests>=2.31
+
+# Dev
+pytest>=7.4

@@ -28,20 +28,19 @@ ilakkmanoharan/LemmaPilot-PR-Watch-Grok/   (PUBLIC: design, docs and planned aut
 │   ├── RULEBOOK.md
 │   ├── SOURCE.md
 │   └── … sibling public workflow docs
-├── src/                                   # Planned; not implemented in this documentation pass
-│   ├── discovery/                         # Upstream, fork, research-repo, site and venue scanners
-│   ├── owner-prs/                         # Owner-fork role classifier: component, stacked, batch, mirror
-│   ├── batches/                           # Lemma batch assembly and manifest checks
-│   ├── compliance/                        # Read-only compliance checker (section 8)
-│   ├── verifier/                          # Lean preflight, proposal_check.py and schema lint, anon HTTP 200
-│   ├── watcher/                           # Parent-merge child watch and pre-approved delivery
-│   ├── papers/                            # Paper track: draft, submitted, published/live, credited
-│   ├── repair/                            # Merge-only upstream main refresh
-│   ├── lineage/                           # Target dependency graph and credit verifier
-│   └── notify/                            # Batched owner alerts and approval-gated drafts
-└── state/                                 # Planned public-safe ledger and incident log
-    ├── ledger.json
-    └── incidents.jsonl
+├── src/lemmapilot_pr_watch/               # First working automation (v0.1)
+│   ├── classifier.py                      # Priority tags: yang-mills, bsd, collatz, other
+│   ├── discovery.py                       # Upstream + owner-repo PR discovery / ledger enrich
+│   ├── readiness.py                       # Draft/CI/review/format/lineage findings
+│   ├── watcher.py                         # Parent-merge child watch + site/PR receipts
+│   ├── alerts.py                          # Job summary + tracking issue + optional email
+│   ├── actions.py / guardrails.py         # Dry-run safe actions; hard bans
+│   ├── outreach.py                        # Maintainer / X drafts only
+│   └── cli.py                             # discover / digest / parent-watch
+├── config/default.yaml                    # Patterns, repos, SLAs, action flags
+├── .github/workflows/                     # priority (5m), hourly, daily, ci
+└── state/                                 # Optional public-safe ledger snapshot
+    └── ledger.json
 
 Related public register (do not duplicate here):
   ilakkmanoharan/LemmaPilot-PR-Watch/
@@ -55,7 +54,7 @@ Private companion repository (PRIVATE): private ledger, outreach state and email
 owner contact settings, lease tokens, private repo references, snapshots.
 ```
 
-GitHub Actions workflows for parent-merge backstop, owner-PR classify, CI police and daily digest are planned for a later implementation phase in this repository; they are not added in this documentation-only pass. The fast child watch (section 4.4) runs on an always-on worker, not on the Actions cron.
+GitHub Actions workflows for priority watch (5-minute cron minimum), hourly scan, daily digest and CI are in `.github/workflows/`. Parent-merge registrations are evaluated on the hourly job; a tighter always-on worker remains optional for sub-minute SLAs beyond Actions cron limits. See [`SETUP.md`](SETUP.md).
 
 ---
 
