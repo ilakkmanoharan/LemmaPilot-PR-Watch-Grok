@@ -1,0 +1,122 @@
+# LemmaPilot PR-Watch — public-safe default configuration
+# Private repos / emails / tokens must come from repository secrets only.
+
+owner_login: ilakkmanoharan
+watch_repo: ilakkmanoharan/LemmaPilot-PR-Watch-Grok
+related_register: ilakkmanoharan/LemmaPilot-PR-Watch
+
+# Protected PRs: never auto-touch these.
+protected_prs:
+  - repo: lefttosolve2/open-math-agents
+    number: 235868
+
+upstreams:
+  - repo: lefttosolve2/open-math-agents
+    role: official_batch
+    priority: true
+  - repo: leanprover-community/mathlib4
+    role: official_unit
+  - repo: google-deepmind/formal-conjectures
+    role: official_unit
+  - repo: google-deepmind/formal-papers-2026
+    role: official_unit
+  - repo: cslib-community/cslib-frontier
+    role: official_unit
+
+# Public owner repos and forks to scan (no private names here).
+owner_repos:
+  - ilakkmanoharan/open-math-agents
+  - ilakkmanoharan/formal-papers-2026
+  - ilakkmanoharan/formal-conjectures
+  - ilakkmanoharan/YangMillsResearch
+  - ilakkmanoharan/YangMillsMassGapLab
+  - ilakkmanoharan/ilak-conjectures
+  - ilakkmanoharan/lemmalib
+  - ilakkmanoharan/LemmaPilot-evidence
+  - ilakkmanoharan/collatz-finite-odd-window
+  - ilakkmanoharan/ComputationalSpacetimeResearch
+  - ilakkmanoharan/UniversalProbabilisticStateAssignmentModel
+  - ilakkmanoharan/cslib-frontier
+  - ilakkmanoharan/mathlib4
+
+priority_patterns:
+  yang-mills:
+    - "(?i)wpc[-_]?yang[-_]?mills"
+    - "(?i)yang[-_]?mills"
+    - "(?i)mass[-_]?gap"
+    - "(?i)wilson[-_]?loop"
+    - "(?i)LowerGapReduction"
+    - "(?i)spectral[-_]?band"
+  bsd:
+    - "(?i)WeierstrassCurve"
+    - "(?i)strongBSD"
+    - "(?i)\\bBSD\\b"
+    - "(?i)bsdQuotient"
+    - "(?i)Birch.*Swinnerton"
+  collatz:
+    - "(?i)CollatzConjecture"
+    - "(?i)\\bcollatz\\b"
+    - "(?i)four[-_]?block[-_]?escape"
+    - "(?i)fractal.*cycle[-_]?entry"
+    - "(?i)cycle[-_]?entry.*collatz"
+    - "(?i)finite[-_]?odd[-_]?window"
+
+# Priority tags are processed first; tighter SLAs apply.
+priority_order:
+  - yang-mills
+  - bsd
+  - collatz
+  - other
+
+slas:
+  priority_alert_minutes: 15
+  full_scan_hours: 1
+  daily_digest_hour_cst: 8
+
+actions:
+  # All write actions are off by default (dry-run).
+  dry_run: true
+  mark_draft_ready: false
+  refresh_stale_branch: false
+  open_prepared_submission: false
+
+alerts:
+  tracking_issue_title: "LemmaPilot PR-Watch — active blockers"
+  tracking_issue_labels:
+    - pr-watch
+    - automation
+  email_enabled: false  # set true only when ALERT_EMAIL_TO secret is configured
+  persist_until_resolved: true
+
+parent_watch:
+  # Registered parent→child maps (extend as children are prepared).
+  # receipt may be a PR URL or a live site receipt URL.
+  registrations: []
+  # Example shape (kept empty by default; populate via private config or workflow input):
+  # - parent_pr: lefttosolve2/open-math-agents#333550
+  #   child_target: proofs/wpc-yang-mills-....lean
+  #   prepared: true
+  #   receipt: null
+
+discovery:
+  author: ilakkmanoharan
+  include_drafts: true
+  per_page: 100
+  max_pages_per_repo: 5
+  respect_rate_limit: true
+  rate_limit_pause_seconds: 2
+  # Private repos, if any, must be supplied via PRIVATE_WATCH_REPOS secret
+  # (comma-separated). Their names must never appear in public logs/issues/commits.
+  private_repos_from_secret: true
+
+outreach:
+  auto_send: false  # drafts only — never send automatically
+
+guardrails:
+  never_force_push: true
+  never_alter_mathematics: true
+  never_fake_proofs: true
+  never_suppress_sorryAx: true
+  never_relabel_verify: true
+  never_bypass_leases: true
+  never_duplicate_occupied_target: true

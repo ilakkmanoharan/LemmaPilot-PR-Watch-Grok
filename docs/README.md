@@ -12,6 +12,7 @@ These pages split [`DESIGN.md`](../DESIGN.md) for browsing. Content is equivalen
 | [Incident Log](06-incident-log.md) | Eight credit and delivery incident cases with observed facts, sides and fixes. |
 | [Outreach Drafts (Not Sent)](07-outreach-drafts.md) | Maintainer message and X post drafts for Ilak's review only. Nothing in this file has been sent or posted. |
 | [Implementation Plan](08-implementation-plan.md) | Repository placement decision, planned layout and phased implementation. |
+| [SETUP](SETUP.md) | Required secrets, how to enable Actions, dry-run safe actions, local run. |
 
 ## Governing workflow (copied)
 
