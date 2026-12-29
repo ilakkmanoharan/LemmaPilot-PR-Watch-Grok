@@ -9,9 +9,11 @@ from lemmapilot_pr_watch.classifier import classify_pr
 from lemmapilot_pr_watch.config import load_config
 from lemmapilot_pr_watch.readiness import (
     analyze,
+    check_accompanying_paper,
     check_downstream_lineage,
     check_missing_upstream_submission,
     check_pr,
+    has_accompanying_paper_signal,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "prs.json"
@@ -94,6 +96,37 @@ def test_analyze_orders_p0_first():
     findings = analyze(prs, cfg)
     assert findings
     assert findings[0]["severity"] in {"P0", "P1"}
+
+
+def test_accompanying_paper_missing_and_present():
+    cfg = load_config()
+    research = {
+        "repo": "ilakkmanoharan/YangMillsResearch",
+        "number": 12,
+        "title": "Yang-Mills mass gap reduction",
+        "body": "Formal proof only.",
+        "files": ["proofs/wpc-yang-mills.R1.H2.lean"],
+        "priority_tag": "yang-mills",
+        "url": "",
+        "ci": {"state": "success"},
+        "is_draft": False,
+    }
+    missing = check_accompanying_paper(research, cfg)
+    assert missing is not None
+    assert missing.kind == "missing_accompanying_paper"
+    with_paper = dict(
+        research,
+        files=["proofs/wpc-yang-mills.R1.H2.lean", "paper/mass-gap.md"],
+    )
+    assert has_accompanying_paper_signal(with_paper)
+    assert check_accompanying_paper(with_paper, cfg) is None
+    with_pub = dict(
+        research,
+        body="## Associated publications\nhttps://arxiv.org/abs/1234.5678",
+    )
+    assert check_accompanying_paper(with_pub, cfg) is None
+    cfg["readiness"] = {"accompanying_paper": {"enabled": False}}
+    assert check_accompanying_paper(research, cfg) is None
 
 
 def test_ci_summary_respects_combined_status_failure():

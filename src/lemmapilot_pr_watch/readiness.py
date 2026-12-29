@@ -11,6 +11,25 @@ from typing import Any
 TEX_HTML_FALSE_POSITIVE = re.compile(r"\$[^$]*<[a-zA-Z]|\\le\s*r\s*<\s*m|0\\le r<m")
 VERIFY_REVIEW = re.compile(r'verify\s*:\s*["\']review["\']', re.I)
 LINEAGE_HINT = re.compile(r"(?i)(?:parent|lineage|reduction|credits?|based on|#\d{4,})")
+# Accompanying paper / publication signals (read-only; no network).
+PAPER_FILE = re.compile(
+    r"(?:^|.*/)"
+    r"(?:(?:paper|manuscript|article|arxiv)[^/]*\.(?:md|tex|pdf|bib)"
+    r"|(?:paper|manuscript|article)s?/[^/]+\.(?:md|tex|pdf|bib)"
+    r"|[^/]+\.(?:pdf|tex|bib))$",
+    re.I,
+)
+PAPER_BODY = re.compile(
+    r"(?:associated\s+publications?|publication(?:\s+link)?s?\s*:|"
+    r"arxiv\.org/(?:abs|pdf)/|doi\.org/|10\.\d{4,9}/[-._;()/:A-Z0-9]+|"
+    r"https?://[^\s)]+\.(?:pdf))",
+    re.I,
+)
+RESEARCH_HINT = re.compile(
+    r"(?:conjecture|theorem|lemma|formal(?:isation|ization)|proof|reduction|"
+    r"yang[-_]?mills|mass[-_]?gap|BSD|collatz|mathlib|formal[-_]?papers)",
+    re.I,
+)
 
 
 @dataclass
@@ -164,8 +183,78 @@ def check_pr(pr: dict[str, Any], config: dict[str, Any]) -> list[Finding]:
             "Record exact blocker; never suppress sorryAx or bypass checker. Fix pin/source only with approval.",
         )
 
+    paper = check_accompanying_paper(pr, config)
+    if paper:
+        findings.append(paper)
+
     # Missing lineage on non-owner downstream PRs is handled separately in lineage scan.
     return findings
+
+
+def _paper_check_enabled(config: dict[str, Any]) -> bool:
+    cfg = config.get("readiness") or {}
+    paper = cfg.get("accompanying_paper") if isinstance(cfg.get("accompanying_paper"), dict) else cfg
+    if isinstance(paper, dict) and "enabled" in paper:
+        return bool(paper.get("enabled"))
+    return True
+
+
+def _looks_like_research_pr(pr: dict[str, Any], config: dict[str, Any]) -> bool:
+    """Cheap local heuristic; no extra API calls."""
+    tag = pr.get("priority_tag") or "other"
+    if tag in {"yang-mills", "bsd", "collatz"}:
+        return True
+    cfg = (config.get("readiness") or {}).get("accompanying_paper") or {}
+    if cfg.get("priority_only"):
+        return False
+    blob = "\n".join(
+        [
+            pr.get("title") or "",
+            (pr.get("body") or "")[:2000],
+            "\n".join((pr.get("files") or [])[:40]),
+        ]
+    )
+    return bool(RESEARCH_HINT.search(blob))
+
+
+def has_accompanying_paper_signal(pr: dict[str, Any]) -> bool:
+    """True when the PR already carries a paper file or publication link/section."""
+    files = pr.get("files") or []
+    if any(isinstance(f, str) and PAPER_FILE.search(f) for f in files):
+        return True
+    body = pr.get("body") or ""
+    return bool(PAPER_BODY.search(body))
+
+
+def check_accompanying_paper(pr: dict[str, Any], config: dict[str, Any]) -> Finding | None:
+    """Flag research PRs that lack an accompanying paper or publication link.
+
+    Read-only and local: uses already-fetched title/body/files only so it cannot
+    explode API usage. Configurable via readiness.accompanying_paper.
+    """
+    if not _paper_check_enabled(config):
+        return None
+    if not _looks_like_research_pr(pr, config):
+        return None
+    if has_accompanying_paper_signal(pr):
+        return None
+    return Finding(
+        severity="P2",
+        kind="missing_accompanying_paper",
+        repo=pr.get("repo") or "",
+        number=int(pr.get("number") or 0),
+        title=pr.get("title") or "",
+        blocker=(
+            "Research PR has no accompanying paper file (PDF/TeX/Markdown manuscript) "
+            "and no linked publication or Associated publications section in the body."
+        ),
+        next_action=(
+            "Add a paper artifact to the PR or document the publication link under "
+            "an Associated publications section."
+        ),
+        priority_tag=pr.get("priority_tag") or "other",
+        url=pr.get("url") or "",
+    )
 
 
 def check_missing_upstream_submission(
@@ -226,9 +315,10 @@ def analyze(prs: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str,
     for pr in ordered:
         for finding in check_pr(pr, config):
             row = finding.to_dict()
+            # Keep visibility flags for the projector; never attach raw head_repo
+            # (private-fork identifiers) onto finding rows destined for export.
             row["private"] = pr.get("private")
             row["_public_observed"] = pr.get("_public_observed")
-            row["head_repo"] = pr.get("head_repo")
             out.append(row)
     # Severity then priority tag
     severity_rank = {"P0": 0, "P1": 1, "P2": 2}

@@ -74,7 +74,9 @@ slas:
   daily_digest_hour_cst: 8
 
 actions:
-  # Hard-disabled: this reference observer has no official writing authority.
+  # All write actions are off by default (dry-run).
+  # Override via repository variables: LEMMAPILOT_DRY_RUN, LEMMAPILOT_MARK_DRAFT_READY,
+  # LEMMAPILOT_REFRESH_STALE, LEMMAPILOT_OPEN_SUBMISSION, LEMMAPILOT_OWNER_MERGE_SWEEP.
   dry_run: true
   mark_draft_ready: false
   refresh_stale_branch: false
@@ -86,20 +88,41 @@ alerts:
   tracking_issue_labels:
     - pr-watch
     - automation
-  email_enabled: false
+  email_enabled: false  # auto-enabled when ALERT_EMAIL_TO + SMTP secrets exist
   persist_until_resolved: true
-  issue_writes_ignore_dry_run: false
+  # Tracking issue writes are NOT gated by actions.dry_run.
+  issue_writes_ignore_dry_run: true
 
 parent_watch:
   auto_detect_days: 14
+  max_parents: 8
+  max_parents_priority: 6
+  receipt_scan_pages: 20
+  receipt_scan_pages_priority: 4
+  prepared_branch_cap: 8
   # Manual registrations override/add to auto-detect.
-  # Parent/receipt reconciliation is private and disabled in the public CLI.
+  # receipt may be an upstream PR URL or a verified site receipt URL (/r/<seq>).
+  # https://lefttosolve.com/p/<problem> is the problem page, never a receipt.
   registrations: []
   # Example:
   # - parent_pr: lefttosolve2/open-math-agents#333550
   #   child_target: proofs/wpc-yang-mills-....lean
   #   prepared: true
   #   receipt: null
+
+# Explicit pre-approved prepared submissions. Also loaded from
+# LEMMAPILOT_PREPARED_SUBMISSIONS JSON (repository variable or secret).
+# Opened only when the parent is merged, the child is free, and the file
+# exists on the head branch at the target path. Dry-run reports would-submit.
+prepared_submissions: []
+# Example (submission stays off by default; never duplicate an existing path):
+# - parent_pr: lefttosolve2/open-math-agents#333550
+#   upstream: lefttosolve2/open-math-agents
+#   target: proofs/example.H1.lean
+#   head: ilakkmanoharan:prepared-h1
+#   title: "[batch] example H1"
+#   content_sha256: "<sha256 of exact approved Lean bytes>"
+#   verified: true
 
 discovery:
   author: ilakkmanoharan
@@ -108,8 +131,17 @@ discovery:
   max_pages_per_repo: 5
   respect_rate_limit: true
   rate_limit_pause_seconds: 2
-  # Private names are denylisted only; public observer never scans them.
-  private_repos_from_secret: false
+  # Private repos, if any, must be supplied via PRIVATE_WATCH_REPOS secret
+  # (comma-separated). Their names must never appear in public logs/issues/commits.
+  # This public observer does not scan private repos; a separate worker may.
+  private_repos_from_secret: true
+
+# Read-only readiness extras. Uses already-fetched PR title/body/files only.
+readiness:
+  accompanying_paper:
+    enabled: true
+    # When true, only yang-mills / bsd / collatz PRs are checked.
+    priority_only: false
 
 outreach:
   auto_send: false  # drafts only — never send automatically

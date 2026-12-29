@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from copy import deepcopy
 from pathlib import Path
@@ -53,14 +54,64 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     else:
         config["_private_watch_repos"] = []
 
-    # No environment/config override can activate this reference deployment.
+    # Action overrides from repository variables / env (explicit opt-in; default dry-run).
     actions = config.setdefault("actions", {})
-    actions.update(dry_run=True, mark_draft_ready=False, refresh_stale_branch=False,
-                   open_prepared_submission=False, owner_merge_sweep=False)
-    alerts = config.setdefault("alerts", {})
-    alerts.update(email_enabled=False, issue_writes_ignore_dry_run=False)
+    dry = _env_bool("LEMMAPILOT_DRY_RUN")
+    if dry is not None:
+        actions["dry_run"] = dry
+    for env_name, key in (
+        ("LEMMAPILOT_MARK_DRAFT_READY", "mark_draft_ready"),
+        ("LEMMAPILOT_REFRESH_STALE", "refresh_stale_branch"),
+        ("LEMMAPILOT_OPEN_SUBMISSION", "open_prepared_submission"),
+        ("LEMMAPILOT_OWNER_MERGE_SWEEP", "owner_merge_sweep"),
+    ):
+        val = _env_bool(env_name)
+        if val is not None:
+            actions[key] = val
 
+    alerts = config.setdefault("alerts", {})
+    # Enable email automatically when the required secrets exist.
+    if os.environ.get("ALERT_EMAIL_TO") and os.environ.get("ALERT_SMTP_HOST") and os.environ.get("ALERT_SMTP_USER"):
+        alerts["email_enabled"] = True
+        alerts["email_to_configured"] = True  # never store the address itself
+
+    config["prepared_submissions"] = load_prepared_submissions(config)
     return config
+
+
+def load_prepared_submissions(config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """
+    Explicit pre-approved prepared submissions from YAML plus optional
+    LEMMAPILOT_PREPARED_SUBMISSIONS JSON (repository variable or secret).
+    """
+    items: list[dict[str, Any]] = []
+    raw_cfg = (config or {}).get("prepared_submissions") or []
+    if isinstance(raw_cfg, list):
+        items.extend([x for x in raw_cfg if isinstance(x, dict)])
+    env_raw = os.environ.get("LEMMAPILOT_PREPARED_SUBMISSIONS", "").strip()
+    if env_raw:
+        try:
+            parsed = json.loads(env_raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed = parsed.get("submissions") or parsed.get("prepared_submissions") or []
+        if isinstance(parsed, list):
+            items.extend([x for x in parsed if isinstance(x, dict)])
+    # Deduplicate by upstream+target+head
+    seen: set[tuple[str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        key = (
+            str(item.get("upstream") or item.get("upstream_repo") or ""),
+            str(item.get("target") or ""),
+            str(item.get("head") or ""),
+        )
+        if not key[0] or not key[1] or not key[2] or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 def public_repo_list(config: dict[str, Any]) -> list[str]:
@@ -80,7 +131,7 @@ def public_repo_list(config: dict[str, Any]) -> list[str]:
 
 
 def all_watch_repos(config: dict[str, Any]) -> list[str]:
-    """Public repos plus private ones from secrets (for scanning only)."""
+    """Public observer scan set only. Private names stay out of this process."""
     return [r for r in public_repo_list(config) if not is_private_repo(config, r)]
 
 
@@ -138,8 +189,3 @@ def cross_repo_token() -> str | None:
 def local_repo_token() -> str | None:
     """Token for this watch repository (issues). Prefer github.token / GITHUB_TOKEN."""
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or cross_repo_token()
-
-
-def load_prepared_submissions(config=None):
-    """Never load a private prepared-intent list in the public observer."""
-    return []

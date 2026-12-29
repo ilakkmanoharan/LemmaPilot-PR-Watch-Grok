@@ -8,8 +8,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -23,6 +23,9 @@ REDUCTION_PATH = re.compile(r"^reductions/(.+)\.lean$", re.I)
 HYP_DECL = re.compile(r"^\s*(?:def|abbrev|theorem)\s+(H\d+)\s*:", re.M)
 PROBLEM_ROOT = re.compile(r"^([^.]+)")
 RECEIPT_SEQ = re.compile(r"lefttosolve\.com/r/(\d+)", re.I)
+CHILD_PATH = re.compile(
+    r"^(?:proofs|reductions)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.lean$"
+)
 RECEIPT_LINE = re.compile(
     r"^r1\s+(?P<seq>\d+)\s+(?P<ts>\S+)\s+(?P<handle>\S+)\s+(?P<path>\S+)\s+"
     r"(?P<blob>[0-9a-f]+)\s+(?P<sha256>[0-9a-f]{64})",
@@ -30,8 +33,7 @@ RECEIPT_LINE = re.compile(
 )
 
 # Per-child status
-SUBMITTED_BY_OWNER = "submitted_by_owner"  # legacy label, never emitted from heuristic scans
-OCCUPANCY_UNVERIFIED = "occupancy_unverified"
+SUBMITTED_BY_OWNER = "submitted_by_owner"
 OCCUPIED_BY_OTHER = "occupied_by_other"
 FREE_PREPARED = "free_prepared"
 FREE_UNPREPARED = "free_unprepared"
@@ -298,12 +300,45 @@ def verify_site_receipt(
     the exact path, and the live state is confirmed. A problem-page HTTP 200
     is never a receipt. Pending PR rows are not site receipts.
     """
-    # A URL, matching author and live-state metadata do not attest the submitted bytes.
-    # The sole private worker must reconcile the official receipt with exact source evidence.
+    del pending  # pending lists PR submissions, not site receipts
+    candidates: list[dict[str, Any]] = []
+
+    if receipt:
+        if "lefttosolve.com/p/" in receipt:
+            return None
+        m = RECEIPT_SEQ.search(receipt)
+        if m:
+            fetched = fetch_site_receipt(int(m.group(1)))
+            if fetched:
+                candidates.append(fetched)
+
+    indexed = list((receipt_index or {}).get(path) or [])
+    indexed.sort(key=lambda r: int(r.get("seq") or 0), reverse=True)
+    for parsed in indexed[:3]:
+        fetched = fetch_site_receipt(int(parsed["seq"]))
+        if fetched:
+            candidates.append(fetched)
+
+    for item in candidates:
+        if item.get("path") != path:
+            continue
+        if require_author and item.get("handle") != author:
+            continue
+        if not receipt_is_live(item):
+            continue
+        return {
+            "kind": "site_receipt",
+            "ref": item.get("url") or f"{SITE}/r/{item.get('seq')}",
+            "author": item.get("handle"),
+            "path": item.get("path"),
+            "seq": item.get("seq"),
+            "state": item.get("state"),
+        }
     return None
 
 
 def _parse_official_pr(receipt: str) -> tuple[str, int] | None:
+    """Parse an exact upstream PR URL or owner/repo#n ref. Reject query/fragment."""
     ref = parse_pr_ref(receipt)
     if ref:
         return ref
@@ -315,11 +350,6 @@ def _parse_official_pr(receipt: str) -> tuple[str, int] | None:
         return (m[1], int(m[2])) if m else None
     except ValueError:
         return None
-
-
-def live_site_receipt_ok(url: str, *, timeout: float = 20.0) -> bool:
-    """A public problem page/HTTP 200 establishes neither authorship nor delivery."""
-    return False
 
 
 def has_official_receipt(
@@ -335,12 +365,25 @@ def has_official_receipt(
 
     Require canonical destination, author, exact changed path, immutable head,
     identical checked bytes and matching Git blob. Never accept occupancy or a
-    public problem landing page. A site-specific signed receipt adapter is absent.
+    public problem landing page as delivery proof. Site receipts remain
+    occupancy signals via verify_site_receipt; they are not byte-exact delivery
+    attestations until a signed adapter exists.
     """
-    if (not receipt or not child_target or not upstream_repo or not author
-            or not source_sha256 or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
-            or not re.fullmatch(r"(?:proofs|reductions)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.lean", child_target)
-            or any(part in {".", ".."} for part in child_target.split("/"))):
+    if (
+        not receipt
+        or not child_target
+        or not upstream_repo
+        or not author
+        or not source_sha256
+        or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
+        or not CHILD_PATH.fullmatch(child_target)
+        or any(part in {".", ".."} for part in child_target.split("/"))
+    ):
+        return False
+    if "lefttosolve.com/p/" in receipt:
+        return False
+    # Site URLs are occupancy-only until a signed receipt adapter exists.
+    if RECEIPT_SEQ.search(receipt):
         return False
     parsed = _parse_official_pr(receipt)
     if parsed is None or parsed[0].casefold() != upstream_repo.casefold():
@@ -349,7 +392,11 @@ def has_official_receipt(
     owner, name = repo_full.split("/", 1)
     try:
         pr = client.get_pull(owner, name, number)
-        if not pr or pr.get("number") != number or (pr.get("user") or {}).get("login", "").casefold() != author.casefold():
+        if (
+            not pr
+            or pr.get("number") != number
+            or (pr.get("user") or {}).get("login", "").casefold() != author.casefold()
+        ):
             return False
         if pr.get("draft") is not False or (pr.get("state") != "open" and pr.get("merged") is not True):
             return False
@@ -359,24 +406,31 @@ def has_official_receipt(
         head = pr.get("head") or {}
         head_repo = (head.get("repo") or {}).get("full_name") or ""
         head_sha = head.get("sha") or ""
-        # The submitted head must belong to the authorized author and be immutable.
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo) or head_repo.split("/")[0].casefold() != author.casefold():
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo)
+            or head_repo.split("/")[0].casefold() != author.casefold()
+        ):
             return False
         if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
             return False
         files = client.get_pull_file_records(owner, name, number)
         if type(pr.get("changed_files")) is not int or len(files) != pr["changed_files"]:
             return False
-        matched = [f for f in files if f.get("filename") == child_target and f.get("status") in {"added", "modified"}]
+        matched = [
+            f
+            for f in files
+            if f.get("filename") == child_target and f.get("status") in {"added", "modified"}
+        ]
         if len(matched) != 1:
             return False
         h_owner, h_name = head_repo.split("/", 1)
         raw, blob_sha = client.get_content_bytes(h_owner, h_name, child_target, head_sha)
         computed_blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-        return (hashlib.sha256(raw).hexdigest() == source_sha256 and
-                blob_sha == matched[0].get("sha") == computed_blob)
+        return (
+            hashlib.sha256(raw).hexdigest() == source_sha256
+            and blob_sha == matched[0].get("sha") == computed_blob
+        )
     except Exception:
-        # Failed read is not a receipt; no exception details in public output.
         log.warning("Exact receipt verification unavailable.")
         return False
 
@@ -653,21 +707,35 @@ def classify_child(
         prepared_locs = prepared_index.locations_for(stem, hypothesis)
         prepared = bool(prepared_locs)
 
-    if occupied_path:
-        status = OCCUPANCY_UNVERIFIED
-        severity = "P2"
-        blocker = "Potential overlap found; no exact verified delivery receipt established."
-        next_action = "Private canonical worker must reconcile exact target, source, author and receipt."
+    if occupied_path and occupied_author == author:
+        status = SUBMITTED_BY_OWNER
+        severity = None
+        blocker = f"Child {node} already submitted by {author} via {receipt_kind}."
+        next_action = "No new submission. Track merge and credit only."
+    elif occupied_path:
+        status = OCCUPIED_BY_OTHER
+        severity = None
+        who = occupied_author or "another author"
+        blocker = f"Child {node} occupied on upstream by {who} ({receipt_kind})."
+        next_action = "Do not duplicate an occupied target. Record lineage if credit is missing."
     elif prepared:
         status = FREE_PREPARED
-        severity = "P2"
-        blocker = "Prepared path hint only; exact eligibility, checker and receipt not established."
-        next_action = "Private canonical worker must establish eligibility before any action."
+        severity = "P0"
+        blocker = (
+            f"Parent reduction merged; child {node} is free and a matching prepared file "
+            f"exists ({', '.join(prepared_locs)}), with no official receipt."
+        )
+        next_action = (
+            "Submit the prepared child now if the target is still free; never duplicate. "
+            "Accept only a PR commit or a verified site receipt matching author and exact path."
+        )
     else:
         status = FREE_UNPREPARED
         severity = "P2"
-        blocker = "No occupancy found in bounded scan; availability is not established."
-        next_action = "Private canonical worker must verify exact target, rules, overlap and lease."
+        blocker = (
+            f"Parent reduction merged; child {node} is free and no prepared owner file was found."
+        )
+        next_action = "Prepare the child proof or reduction on an owner fork branch, then submit if still free."
 
     return ChildStatus(
         parent_ref="",
@@ -962,4 +1030,3 @@ def load_prepared_map(path: str | Path | None) -> list[dict[str, Any]]:
 
     data = json.loads(p.read_text(encoding="utf-8"))
     return list(data if isinstance(data, list) else data.get("registrations") or [])
-

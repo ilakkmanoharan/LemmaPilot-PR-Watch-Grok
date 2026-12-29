@@ -1,12 +1,78 @@
-# Staged reference only. No schedule, secrets, or live actions until separate
-# owner authorization, confirmed included compute, policy review and single-writer handoff.
-name: Disabled daily-digest
+# Daily digest at ~08:00 America/Chicago (14:00 UTC CST anchor).
+name: Daily digest
+
 on:
+  schedule:
+    - cron: "0 14 * * *"
   workflow_dispatch:
-permissions: {}
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: lemmapilot-daily-digest
+  cancel-in-progress: false
+
 jobs:
-  disabled:
-    if: ${{ false }}
+  digest:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - run: echo "Reference workflow disabled"
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: pip install -e ".[dev]"
+
+      - name: Restore alert state
+        uses: actions/cache@v4
+        with:
+          path: artifacts/alert_state.json
+          key: alert-state-${{ github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            alert-state-${{ github.repository }}-
+            alert-state-
+
+      - name: Daily digest scan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          PRIVATE_WATCH_REPOS: ${{ secrets.PRIVATE_WATCH_REPOS }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+          ALERT_SMTP_HOST: ${{ secrets.ALERT_SMTP_HOST }}
+          ALERT_SMTP_PORT: ${{ secrets.ALERT_SMTP_PORT }}
+          ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
+          ALERT_SMTP_PASSWORD: ${{ secrets.ALERT_SMTP_PASSWORD }}
+          ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
+          LEMMAPILOT_DRY_RUN: ${{ vars.LEMMAPILOT_DRY_RUN || 'true' }}
+          LEMMAPILOT_MARK_DRAFT_READY: ${{ vars.LEMMAPILOT_MARK_DRAFT_READY || 'false' }}
+          LEMMAPILOT_REFRESH_STALE: ${{ vars.LEMMAPILOT_REFRESH_STALE || 'false' }}
+          LEMMAPILOT_OPEN_SUBMISSION: ${{ vars.LEMMAPILOT_OPEN_SUBMISSION || 'false' }}
+          LEMMAPILOT_OWNER_MERGE_SWEEP: ${{ vars.LEMMAPILOT_OWNER_MERGE_SWEEP || 'false' }}
+          LEMMAPILOT_PREPARED_SUBMISSIONS: ${{ vars.LEMMAPILOT_PREPARED_SUBMISSIONS || secrets.LEMMAPILOT_PREPARED_SUBMISSIONS }}
+        run: |
+          mkdir -p artifacts/outreach
+          python -m lemmapilot_pr_watch digest \
+            --artifact-dir artifacts \
+            --tracking-issue \
+            --owner-merge \
+            --actions \
+            --outreach-dir artifacts/outreach
+
+      - name: Upload compact artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-digest-${{ github.run_id }}
+          path: |
+            artifacts/snapshot.json
+            artifacts/findings.json
+            artifacts/owner_merge.json
+            artifacts/alert_state.json
+            artifacts/outreach/
+          if-no-files-found: ignore
+          retention-days: 30

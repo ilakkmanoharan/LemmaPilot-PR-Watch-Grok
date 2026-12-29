@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -16,6 +17,15 @@ log = logging.getLogger(__name__)
 API = "https://api.github.com"
 GRAPHQL = "https://api.github.com/graphql"
 
+# Opt-in write allowlist (relative API paths). POST /repos/.../merges is never allowed.
+_WRITE_ALLOW = (
+    re.compile(r"^POST:/repos/[^/]+/[^/]+/issues$"),
+    re.compile(r"^PATCH:/repos/[^/]+/[^/]+/issues/\d+$"),
+    re.compile(r"^PUT:/repos/[^/]+/[^/]+/pulls/\d+/update-branch$"),
+    re.compile(r"^POST:/repos/[^/]+/[^/]+/pulls$"),
+    re.compile(r"^PUT:/repos/[^/]+/[^/]+/pulls/\d+/merge$"),
+)
+
 
 class GitHubClient:
     def __init__(
@@ -26,11 +36,13 @@ class GitHubClient:
         pause_seconds: float = 2.0,
         session: requests.Session | None = None,
         redact_config: dict[str, Any] | None = None,
+        allow_writes: bool = False,
     ) -> None:
         self.token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         self.respect_rate_limit = respect_rate_limit
         self.pause_seconds = pause_seconds
         self.redact_config = redact_config or {}
+        self.allow_writes = bool(allow_writes)
         self.session = session or requests.Session()
         self.session.headers.update(
             {
@@ -44,6 +56,7 @@ class GitHubClient:
 
     def _safe_err(self, method: str, path: str, status: int, text: str) -> str:
         # API paths and response bodies can contain arbitrary private metadata.
+        del method, path, text
         return f"GitHub API request failed (HTTP {status})."
 
     def _wait_for_rate_limit(self, response: requests.Response) -> None:
@@ -59,6 +72,12 @@ class GitHubClient:
             log.warning("Hit GitHub rate limit; sleeping %ss", self.pause_seconds * 10)
             time.sleep(self.pause_seconds * 10)
 
+    def _assert_write_allowed(self, method: str, path: str) -> None:
+        key = f"{method.upper()}:{path}"
+        if any(pat.fullmatch(key) for pat in _WRITE_ALLOW):
+            return
+        raise RuntimeError("Read-only observer: mutation not authorized.")
+
     def request(
         self,
         method: str,
@@ -68,10 +87,12 @@ class GitHubClient:
         json_body: dict[str, Any] | None = None,
         timeout: float = 60.0,
     ) -> Any:
-        if method.upper() != "GET":
-            raise RuntimeError("Read-only observer: mutation not authorized.")
         if not path.startswith("/") or path.startswith("//"):
             raise RuntimeError("GitHub API path not allowed.")
+        if method.upper() != "GET":
+            if not self.allow_writes:
+                raise RuntimeError("Read-only observer: mutation not authorized.")
+            self._assert_write_allowed(method, path)
         url = f"{API}{path}"
         try:
             response = self.session.request(method, url, params=params, json=json_body, timeout=timeout)
@@ -90,13 +111,23 @@ class GitHubClient:
         return self.request("GET", path, **kwargs)
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
-        if not query.lstrip().startswith("query"):
+        stripped = query.lstrip()
+        is_mutation = stripped.startswith("mutation")
+        if is_mutation:
+            if not self.allow_writes:
+                raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
+            if "markPullRequestReadyForReview" not in query:
+                raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
+        elif not stripped.startswith("query"):
             raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
-        response = self.session.post(
-            GRAPHQL,
-            json={"query": query, "variables": variables or {}},
-            timeout=60.0,
-        )
+        try:
+            response = self.session.post(
+                GRAPHQL,
+                json={"query": query, "variables": variables or {}},
+                timeout=60.0,
+            )
+        except requests.RequestException:
+            raise RuntimeError("GitHub API connection failed.") from None
         self._wait_for_rate_limit(response)
         if response.status_code >= 400:
             raise RuntimeError(self._safe_err("POST", "/graphql", response.status_code, response.text))
@@ -144,27 +175,31 @@ class GitHubClient:
         return [f.get("filename", "") for f in files if isinstance(f, dict)]
 
     def get_pull_file_records(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
-        return [f for f in self.paginate(f"/repos/{owner}/{repo}/pulls/{number}/files", max_pages=30)
-                if isinstance(f, dict)]
+        return [
+            f
+            for f in self.paginate(f"/repos/{owner}/{repo}/pulls/{number}/files", max_pages=30)
+            if isinstance(f, dict)
+        ]
 
     def get_content_bytes(self, owner: str, repo: str, path: str, ref: str) -> tuple[bytes, str]:
         import base64
         from urllib.parse import quote
+
         data = self.get(f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}", params={"ref": ref})
-        if (not isinstance(data, dict) or data.get("type") != "file"
-                or data.get("encoding") != "base64" or not isinstance(data.get("content"), str)
-                or not isinstance(data.get("sha"), str)):
+        if (
+            not isinstance(data, dict)
+            or data.get("type") != "file"
+            or data.get("encoding") != "base64"
+            or not isinstance(data.get("content"), str)
+            or not isinstance(data.get("sha"), str)
+        ):
             raise RuntimeError("Exact content unavailable.")
         return base64.b64decode("".join(data["content"].split()), validate=True), data["sha"]
 
-    def get_contents(
-        self, owner: str, repo: str, path: str, *, ref: str = "main"
-    ) -> Any:
+    def get_contents(self, owner: str, repo: str, path: str, *, ref: str = "main") -> Any:
         return self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
 
-    def get_file_text(
-        self, owner: str, repo: str, path: str, *, ref: str = "main"
-    ) -> str | None:
+    def get_file_text(self, owner: str, repo: str, path: str, *, ref: str = "main") -> str | None:
         data = self.get_contents(owner, repo, path, ref=ref)
         if not isinstance(data, dict) or data.get("type") == "dir":
             return None
@@ -183,7 +218,6 @@ class GitHubClient:
             if resp.status_code == 200:
                 return resp.text
         return None
-
 
     def get_issue_comments(self, owner: str, repo: str, number: int, *, max_pages: int = 2) -> list[dict[str, Any]]:
         return self.paginate(f"/repos/{owner}/{repo}/issues/{number}/comments", max_pages=max_pages)
@@ -265,7 +299,6 @@ class GitHubClient:
             {"id": node_id},
         )
         pr = ((data.get("markPullRequestReadyForReview") or {}).get("pullRequest") or {})
-        # Read back via REST for confirmation
         verified = self.get_pull(owner, repo, number) or {}
         is_draft = verified.get("draft")
         if is_draft is True or pr.get("isDraft") is True:
@@ -273,10 +306,6 @@ class GitHubClient:
         return {"graphql": pr, "verified_draft": bool(is_draft), "number": number}
 
     def update_pr_branch(self, owner: str, repo: str, number: int) -> dict[str, Any] | None:
-        """
-        Update a PR head branch by merging the base into it (GitHub update-branch).
-        Works for fork-head PRs when the token can write the head repository.
-        """
         return self.request(
             "PUT",
             f"/repos/{owner}/{repo}/pulls/{number}/update-branch",
@@ -301,16 +330,9 @@ class GitHubClient:
         head: str,
         commit_message: str,
     ) -> dict[str, Any] | None:
-        """Merge base into head with a merge commit on owner/repo (never force-push)."""
-        return self.request(
-            "POST",
-            f"/repos/{owner}/{repo}/merges",
-            json_body={
-                "base": head,
-                "head": base,
-                "commit_message": commit_message,
-            },
-        )
+        """Intentionally unavailable: ambiguous /merges fallback is never authorized."""
+        del owner, repo, base, head, commit_message
+        raise RuntimeError("Read-only observer: mutation not authorized.")
 
     def create_pull(
         self,
@@ -350,10 +372,28 @@ class GitHubClient:
             json_body={"sha": sha, "merge_method": merge_method},
         )
 
+    def get_tree(
+        self,
+        owner: str,
+        repo: str,
+        tree_sha: str,
+        *,
+        recursive: bool = True,
+    ) -> dict[str, Any] | None:
+        params = {"recursive": "1"} if recursive else None
+        return self.get(f"/repos/{owner}/{repo}/git/trees/{tree_sha}", params=params)
+
+    def list_branches(self, owner: str, repo: str, *, max_pages: int = 2) -> list[dict[str, Any]]:
+        return [
+            b
+            for b in self.paginate(f"/repos/{owner}/{repo}/branches", max_pages=max_pages)
+            if isinstance(b, dict)
+        ]
+
     def path_occupied_on_default(
         self, owner: str, repo: str, path: str, *, ref: str = "main"
     ) -> bool:
-        data = self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
+        data = self.get_contents(owner, repo, path, ref=ref)
         return data is not None
 
     def search_code(self, query: str, *, max_pages: int = 1) -> list[dict[str, Any]]:
