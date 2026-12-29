@@ -96,7 +96,7 @@ def check_pr(pr: dict[str, Any], config: dict[str, Any]) -> list[Finding]:
     is_draft = bool(pr.get("is_draft"))
     merger = pr.get("merger_verdict")
 
-    if is_draft and ci_state == "success" and mergeable is not False:
+    if is_draft and ci_state == "success" and mergeable is True:
         body = (pr.get("body") or "").lower()
         incomplete = any(x in body for x in ("wip", "incomplete", "do not merge", "not ready"))
         if not incomplete:
@@ -104,7 +104,7 @@ def check_pr(pr: dict[str, Any], config: dict[str, Any]) -> list[Finding]:
                 "P1",
                 "draft_ready",
                 "Draft PR looks review-ready (CI green, no incompleteness marker).",
-                "Mark non-draft (safe action; dry-run by default) and request review.",
+                "Manual review required; no automatic writes.",
             )
 
     if ci_state in {"failure", "cancelled"}:
@@ -113,7 +113,7 @@ def check_pr(pr: dict[str, Any], config: dict[str, Any]) -> list[Finding]:
             "P1" if tag == "other" else "P0",
             "ci_failing",
             f"CI state={ci_state}; failing={failing or 'unknown'}.",
-            "Inspect failing checks; refresh from upstream main with a merge commit if stale.",
+            "Inspect current-head failures; any refresh needs separate owner authorization.",
         )
 
     if mergeable_state in {"dirty", "behind"} or mergeable is False:
@@ -225,7 +225,11 @@ def analyze(prs: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str,
     out: list[dict[str, Any]] = []
     for pr in ordered:
         for finding in check_pr(pr, config):
-            out.append(finding.to_dict())
+            row = finding.to_dict()
+            row["private"] = pr.get("private")
+            row["_public_observed"] = pr.get("_public_observed")
+            row["head_repo"] = pr.get("head_repo")
+            out.append(row)
     # Severity then priority tag
     severity_rank = {"P0": 0, "P1": 1, "P2": 2}
     out.sort(

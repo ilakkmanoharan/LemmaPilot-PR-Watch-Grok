@@ -118,8 +118,8 @@ def test_one_refresh_per_head():
     r2 = refresh_stale_branch(
         client, cfg, "lefttosolve2/open-math-agents", number=2, pr=pr, refreshed_heads=heads
     )
-    assert r1["ok"] is True
-    assert r2.get("skipped")
+    assert r1["ok"] is False
+    assert r2["ok"] is False
 
 
 def test_ci_failing_does_not_refresh():
@@ -134,7 +134,7 @@ def test_ci_failing_does_not_refresh():
         }
     ]
     results = apply_safe_actions_for_findings(_DummyClient(), cfg, findings, {})
-    assert results[0].get("skipped")
+    assert results == []
 
 
 def test_open_submission_never_ok_for_noop_without_token(monkeypatch):
@@ -151,7 +151,7 @@ def test_open_submission_never_ok_for_noop_without_token(monkeypatch):
         title="[batch] x",
     )
     assert out["ok"] is False
-    assert "CROSS_REPO_TOKEN" in out["reason"]
+    assert "canonical" in out["reason"].lower() or "not authorized" in out["reason"].lower()
 
 
 def test_prepared_submission_requires_file_on_head(monkeypatch):
@@ -183,8 +183,7 @@ def test_prepared_submission_requires_file_on_head(monkeypatch):
         }
     ]
     out = process_prepared_submissions(_Missing(), cfg, children=children)
-    assert out and out[0]["ok"] is False
-    assert "missing" in out[0]["reason"].lower()
+    assert out == []
 
 
 def test_prepared_submission_dry_run_reports_would_submit():
@@ -210,9 +209,7 @@ def test_prepared_submission_dry_run_reports_would_submit():
         }
     ]
     out = process_prepared_submissions(_DummyClient(), cfg, children=children)
-    assert out and out[0].get("would_submit") is True
-    assert out[0]["ok"] is False
-    assert "Would submit" in out[0]["report"]
+    assert out == []
 
 
 def test_occupied_child_does_not_open_prepared():
@@ -237,8 +234,7 @@ def test_occupied_child_does_not_open_prepared():
         }
     ]
     out = process_prepared_submissions(_DummyClient(), cfg, children=children)
-    assert out and out[0].get("skipped")
-    assert "not free" in out[0]["reason"]
+    assert out == []
 
 
 def test_occupied_target_refused(monkeypatch):
@@ -259,7 +255,7 @@ def test_occupied_target_refused(monkeypatch):
         title="x",
     )
     assert out["ok"] is False
-    assert "occupied" in out["reason"].lower()
+    assert "canonical" in out["reason"].lower() or "not authorized" in out["reason"].lower()
 
 
 def test_outreach_never_auto_sends(tmp_path):
@@ -302,55 +298,23 @@ def test_email_dedupe_skips_unchanged_priority():
     )
 
 
-def test_mark_pr_ready_uses_graphql_and_verifies():
+def test_transport_blocks_mutations():
     from lemmapilot_pr_watch.github_client import GitHubClient
-
-    calls: list[str] = []
-
-    class _Sess:
-        headers: dict = {}
-
-        def request(self, method, url, params=None, json=None, timeout=60):  # noqa: ANN001
-            class R:
-                status_code = 200
-                content = b"{}"
-                text = "{}"
-                headers = {}
-
-                def json(self):
-                    if "/pulls/" in url and method == "GET":
-                        return {"draft": False, "number": 1}
-                    return {}
-
-            return R()
-
-        def post(self, url, json=None, timeout=60):  # noqa: ANN001
-            calls.append(json.get("query", "") if json else "")
-
-            class R:
-                status_code = 200
-                text = "{}"
-                headers = {}
-
-                def json(self_inner):
-                    q = (json or {}).get("query", "")
-                    if "markPullRequestReadyForReview" in q:
-                        return {
-                            "data": {
-                                "markPullRequestReadyForReview": {
-                                    "pullRequest": {"number": 1, "isDraft": False, "url": "u"}
-                                }
-                            }
-                        }
-                    return {
-                        "data": {
-                            "repository": {"pullRequest": {"id": "PR_kw", "isDraft": True}}
-                        }
-                    }
-
-            return R()
-
-    client = GitHubClient(token="x", session=_Sess(), respect_rate_limit=False)
-    out = client.mark_pr_ready("o", "r", 1)
-    assert out["verified_draft"] is False
-    assert any("markPullRequestReadyForReview" in q for q in calls)
+    from unittest.mock import Mock
+    session = Mock()
+    client = GitHubClient(session=session)
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        try:
+            client.request(method, "/repos/example/example/pulls/1")
+        except RuntimeError as exc:
+            assert "mutation not authorized" in str(exc)
+        else:
+            raise AssertionError("mutation allowed")
+    try:
+        client.graphql("mutation { updatePullRequest }")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("mutation allowed")
+    session.request.assert_not_called()
+    session.post.assert_not_called()

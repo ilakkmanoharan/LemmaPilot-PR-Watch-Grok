@@ -10,6 +10,7 @@ from typing import Any
 from .classifier import classify_pr
 from .config import all_watch_repos, is_private_repo, redact_repo
 from .github_client import GitHubClient
+from .privacy import configured_public
 
 log = logging.getLogger(__name__)
 
@@ -96,24 +97,40 @@ def _merger_verdict(comments: list[dict[str, Any]]) -> str | None:
 
 
 def _ci_summary(check_runs: list[dict[str, Any]], status: dict[str, Any] | None) -> dict[str, Any]:
-    """Combine check-runs and commit statuses conservatively (any failure/pending wins)."""
-    failing = [c.get("name") for c in check_runs if c.get("conclusion") in {"failure", "timed_out", "cancelled"}]
-    pending = [c.get("name") for c in check_runs if c.get("status") != "completed"]
-    conclusions = [c.get("conclusion") for c in check_runs if c.get("status") == "completed"]
-    combined = (status or {}).get("state") if status else None
-    # Commit statuses: failure/error/pending must not be ignored when checks look green.
+    """No readiness from absent, incomplete, skipped, or unknown checks."""
+    failing, pending, unknown = [], [], []
+    positive = False
+    failure_states = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"}
+    for check in check_runs:
+        state, conclusion = check.get("status"), check.get("conclusion")
+        if state != "completed":
+            pending.append("check-run")
+        elif conclusion in failure_states:
+            failing.append("check-run")
+        elif conclusion == "success":
+            positive = True
+        else:
+            unknown.append("check-run")  # neutral/skipped/missing is not proof of success
+    combined = status.get("state") if isinstance(status, dict) else None
     if combined in {"failure", "error"}:
-        failing = list(failing) + ["combined-status"]
-    if combined == "pending":
-        pending = list(pending) + ["combined-status"]
-    if failing or combined in {"failure", "error"}:
-        state = "failure"
-    elif pending or combined == "pending":
-        state = "pending"
-    elif conclusions or combined == "success":
-        state = "success"
+        failing.append("combined-status")
+    elif combined == "pending":
+        pending.append("combined-status")
+    elif combined == "success":
+        positive = True
     else:
-        state = combined or "unknown"
+        unknown.append("combined-status")
+    # A reported successful aggregate cannot override individual non-success statuses.
+    for item in (status or {}).get("statuses") or []:
+        st = item.get("state")
+        if st in {"failure", "error"}:
+            failing.append("commit-status")
+        elif st == "pending":
+            pending.append("commit-status")
+        elif st != "success":
+            unknown.append("commit-status")
+    state = ("failure" if failing else "pending" if pending else
+             "unknown" if unknown or not positive else "success")
     return {"state": state, "failing": failing, "pending": pending, "combined": combined}
 
 
@@ -134,7 +151,9 @@ def enrich_pr(
     """
     owner, name = _split_repo(repo)
     number = int(item.get("number") or 0)
-    private = is_private_repo(config, repo)
+    if not configured_public(config, repo):
+        raise ValueError("Repository is not on the public allowlist.")
+    private = False
     public_repo = redact_repo(config, repo)
 
     # Search results are issue-shaped; pull endpoint has mergeability / draft.
@@ -144,11 +163,18 @@ def enrich_pr(
         pulled = client.get_pull(owner, name, number)
         if pulled:
             detail = pulled
-    except Exception as exc:  # noqa: BLE001
-        log.debug("pull meta fetch failed for %s#%s: %s", public_repo, number, exc)
-
+    except Exception:
+        raise ValueError("Pull metadata unavailable.") from None
     head = detail.get("head") or {}
     base = detail.get("base") or {}
+    head_repo, base_repo = head.get("repo") or {}, base.get("repo") or {}
+    if (head_repo.get("private") is not False or base_repo.get("private") is not False
+            or head_repo.get("visibility", "public") != "public"
+            or base_repo.get("visibility", "public") != "public"
+            or (base_repo.get("full_name") or "").casefold() != repo.casefold()
+            or not head_repo.get("full_name")
+            or is_private_repo(config, head_repo["full_name"])):
+        raise ValueError("Public visibility of exact PR repositories not established.")
     head_sha = head.get("sha") or ""
     files: list[str] = []
     comments: list[dict[str, Any]] = []
@@ -159,23 +185,25 @@ def enrich_pr(
     if need_files and head_sha:
         try:
             files = client.get_pull_files(owner, name, number)
+            if type(detail.get("changed_files")) is not int or len(files) != detail["changed_files"]:
+                raise ValueError("Changed-path coverage incomplete.")
         except Exception as exc:  # noqa: BLE001
-            log.debug("files fetch failed for %s#%s: %s", public_repo, number, exc)
+            raise ValueError("Changed paths unavailable; priority coverage incomplete.") from None
     if deep and head_sha:
         try:
             comments = client.get_issue_comments(owner, name, number)
         except Exception as exc:  # noqa: BLE001
-            log.debug("comments fetch failed for %s#%s: %s", public_repo, number, exc)
+            log.debug("comments fetch failed; coverage incomplete")
         try:
             reviews = client.get_reviews(owner, name, number)
         except Exception as exc:  # noqa: BLE001
-            log.debug("reviews fetch failed for %s#%s: %s", public_repo, number, exc)
+            log.debug("reviews fetch failed; coverage incomplete")
         try:
             status = client.get_combined_status(owner, name, head_sha)
             checks = client.get_check_runs(owner, name, head_sha)
             ci = _ci_summary(checks, status)
         except Exception as exc:  # noqa: BLE001
-            log.debug("CI fetch failed for %s#%s: %s", public_repo, number, exc)
+            log.debug("CI fetch failed; coverage incomplete")
 
     head_repo_full = None
     if isinstance(head.get("repo"), dict):
@@ -219,6 +247,7 @@ def enrich_pr(
         "created_at": detail.get("created_at") or item.get("created_at"),
         "scanned_at": _now_iso(),
         "private": private,
+        "_public_observed": True,
     }
     classification = classify_pr(entry, config)
     entry["priority_tag"] = classification.tag
@@ -261,8 +290,14 @@ def discover(
 
     ledger_entries: list[dict[str, Any]] = []
     for repo in target_repos:
-        public = redact_repo(config, repo)
+        if not configured_public(config, repo):
+            continue  # private discovery belongs exclusively to the private hourly worker
         try:
+            owner, name = _split_repo(repo)
+            meta = client.get_repo(owner, name)
+            if not meta or meta.get("private") is not False or meta.get("visibility", "public") != "public":
+                log.warning("Repository visibility unavailable; public scan skipped.")
+                continue
             if priority_only:
                 upstream_priority = any(
                     u.get("repo") == repo and u.get("priority")
@@ -306,9 +341,9 @@ def discover(
             else:
                 items = _search_author_prs(client, repo, author, state="open", max_pages=max_pages)
         except Exception as exc:  # noqa: BLE001
-            log.warning("discovery failed for %s: %s", public, exc)
+            log.warning("Discovery failed; coverage incomplete.")
             continue
-        log.info("discovered %s candidate PRs by %s in %s", len(items), author, public)
+        log.info("Discovered public-repository candidates; exact head visibility still required.")
         for item in items:
             try:
                 rough = {
@@ -333,6 +368,6 @@ def discover(
                     entry = enrich_pr(client, config, repo, item, deep=deep)
                 ledger_entries.append(entry)
             except Exception as exc:  # noqa: BLE001
-                log.warning("enrich failed for %s#%s: %s", public, item.get("number"), exc)
+                log.warning("PR enrichment unavailable; coverage incomplete.")
 
     return ledger_entries

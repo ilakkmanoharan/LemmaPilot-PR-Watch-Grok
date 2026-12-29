@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .privacy import public_safe_structure
+
 
 def _stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -80,6 +82,7 @@ def write_drafts(
     path.mkdir(parents=True, exist_ok=True)
     maint = path / "maintainer-message.draft.txt"
     xpost = path / "x-post.draft.txt"
-    maint.write_text(draft_maintainer_message(findings), encoding="utf-8")
-    xpost.write_text(draft_x_post(findings), encoding="utf-8")
+    safe = public_safe_structure(config, findings)
+    maint.write_text(draft_maintainer_message(safe), encoding="utf-8")
+    xpost.write_text(draft_x_post(safe), encoding="utf-8")
     return {"maintainer": maint, "x_post": xpost}

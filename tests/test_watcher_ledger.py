@@ -7,6 +7,7 @@ from lemmapilot_pr_watch.watcher import (
     FREE_PREPARED,
     FREE_UNPREPARED,
     OCCUPIED_BY_OTHER,
+    OCCUPANCY_UNVERIFIED,
     SUBMITTED_BY_OWNER,
     classify_child,
     has_official_receipt,
@@ -182,7 +183,7 @@ def test_one_child_on_main_does_not_hide_the_other():
         wiki_paths={"proofs/demo.R1.H2.lean"},
     )
     h1 = _classify(client=client, hypothesis="H1", wiki_paths={"proofs/demo.R1.H2.lean"})
-    assert h2.status == OCCUPIED_BY_OTHER
+    assert h2.status == OCCUPANCY_UNVERIFIED
     assert h1.status == FREE_UNPREPARED
     assert h1.severity == "P2"
 
@@ -198,7 +199,7 @@ def test_open_pr_further_reduction_occupies_child():
             }
         ]
     )
-    assert child.status == OCCUPIED_BY_OTHER
+    assert child.status == OCCUPANCY_UNVERIFIED
     assert child.receipt_kind == "upstream_pr"
     assert child.receipt_author == "Alex-Bouchet"
 
@@ -214,15 +215,15 @@ def test_open_owner_pr_counts_as_receipt():
             }
         ]
     )
-    assert child.status == SUBMITTED_BY_OWNER
+    assert child.status == OCCUPANCY_UNVERIFIED
     assert child.receipt_kind == "upstream_pr"
-    assert child.severity is None
+    assert child.severity == "P2"
 
 
 def test_free_prepared_child_is_p0():
     child = _classify(prepared_index=_Prep({"H1": ["ilakkmanoharan/open-math-agents@main:proofs/demo.R1.H1.lean"]}))
     assert child.status == FREE_PREPARED
-    assert child.severity == "P0"
+    assert child.severity == "P2"
     assert child.prepared is True
 
 
@@ -238,3 +239,4 @@ def test_ledger_only_writes_on_change(tmp_path):
     assert save_ledger(ledger2, path, only_if_changed=True) is False
     ledger2["prs"][0]["title"] = "changed"
     assert save_ledger(ledger2, path, only_if_changed=True) is True
+

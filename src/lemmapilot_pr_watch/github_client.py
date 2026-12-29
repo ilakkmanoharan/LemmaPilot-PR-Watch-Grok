@@ -43,11 +43,8 @@ class GitHubClient:
             self.session.headers["Authorization"] = f"Bearer {self.token}"
 
     def _safe_err(self, method: str, path: str, status: int, text: str) -> str:
-        safe_path = redact_text(self.redact_config, path) if self.redact_config else path
-        safe_text = redact_text(self.redact_config, text[:400]) if self.redact_config else text[:400]
-        if PRIVATE_PLACEHOLDER in safe_path or "<private" in safe_path:
-            return f"GitHub API {method} <redacted> -> {status}"
-        return f"GitHub API {method} {safe_path} -> {status}: {safe_text}"
+        # API paths and response bodies can contain arbitrary private metadata.
+        return f"GitHub API request failed (HTTP {status})."
 
     def _wait_for_rate_limit(self, response: requests.Response) -> None:
         if not self.respect_rate_limit:
@@ -71,8 +68,15 @@ class GitHubClient:
         json_body: dict[str, Any] | None = None,
         timeout: float = 60.0,
     ) -> Any:
-        url = path if path.startswith("http") else f"{API}{path}"
-        response = self.session.request(method, url, params=params, json=json_body, timeout=timeout)
+        if method.upper() != "GET":
+            raise RuntimeError("Read-only observer: mutation not authorized.")
+        if not path.startswith("/") or path.startswith("//"):
+            raise RuntimeError("GitHub API path not allowed.")
+        url = f"{API}{path}"
+        try:
+            response = self.session.request(method, url, params=params, json=json_body, timeout=timeout)
+        except requests.RequestException:
+            raise RuntimeError("GitHub API connection failed.") from None
         self._wait_for_rate_limit(response)
         if response.status_code == 404:
             return None
@@ -86,6 +90,8 @@ class GitHubClient:
         return self.request("GET", path, **kwargs)
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not query.lstrip().startswith("query"):
+            raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
         response = self.session.post(
             GRAPHQL,
             json={"query": query, "variables": variables or {}},
@@ -96,8 +102,7 @@ class GitHubClient:
             raise RuntimeError(self._safe_err("POST", "/graphql", response.status_code, response.text))
         data = response.json()
         if data.get("errors"):
-            msg = redact_text(self.redact_config, str(data["errors"]))
-            raise RuntimeError(f"GraphQL errors: {msg}")
+            raise RuntimeError("GitHub GraphQL request failed.")
         return data.get("data") or {}
 
     def paginate(
@@ -138,6 +143,48 @@ class GitHubClient:
         files = self.paginate(f"/repos/{owner}/{repo}/pulls/{number}/files", max_pages=max_pages)
         return [f.get("filename", "") for f in files if isinstance(f, dict)]
 
+    def get_pull_file_records(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
+        return [f for f in self.paginate(f"/repos/{owner}/{repo}/pulls/{number}/files", max_pages=30)
+                if isinstance(f, dict)]
+
+    def get_content_bytes(self, owner: str, repo: str, path: str, ref: str) -> tuple[bytes, str]:
+        import base64
+        from urllib.parse import quote
+        data = self.get(f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}", params={"ref": ref})
+        if (not isinstance(data, dict) or data.get("type") != "file"
+                or data.get("encoding") != "base64" or not isinstance(data.get("content"), str)
+                or not isinstance(data.get("sha"), str)):
+            raise RuntimeError("Exact content unavailable.")
+        return base64.b64decode("".join(data["content"].split()), validate=True), data["sha"]
+
+    def get_contents(
+        self, owner: str, repo: str, path: str, *, ref: str = "main"
+    ) -> Any:
+        return self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
+
+    def get_file_text(
+        self, owner: str, repo: str, path: str, *, ref: str = "main"
+    ) -> str | None:
+        data = self.get_contents(owner, repo, path, ref=ref)
+        if not isinstance(data, dict) or data.get("type") == "dir":
+            return None
+        encoding = data.get("encoding")
+        content = data.get("content")
+        if encoding == "base64" and isinstance(content, str):
+            import base64
+
+            raw = base64.b64decode(content)
+            return raw.decode("utf-8", errors="replace")
+        if isinstance(content, str) and content:
+            return content
+        download = data.get("download_url")
+        if download:
+            resp = self.session.get(download, timeout=60.0)
+            if resp.status_code == 200:
+                return resp.text
+        return None
+
+
     def get_issue_comments(self, owner: str, repo: str, number: int, *, max_pages: int = 2) -> list[dict[str, Any]]:
         return self.paginate(f"/repos/{owner}/{repo}/issues/{number}/comments", max_pages=max_pages)
 
@@ -145,13 +192,21 @@ class GitHubClient:
         return self.paginate(f"/repos/{owner}/{repo}/pulls/{number}/reviews", max_pages=2)
 
     def get_combined_status(self, owner: str, repo: str, ref: str) -> dict[str, Any] | None:
-        return self.get(f"/repos/{owner}/{repo}/commits/{ref}/status")
+        data = self.get(f"/repos/{owner}/{repo}/commits/{ref}/status", params={"per_page": 100})
+        if not isinstance(data, dict) or not isinstance(data.get("statuses"), list):
+            raise RuntimeError("Commit-status coverage unavailable.")
+        if data.get("total_count") != len(data["statuses"]):
+            raise RuntimeError("Commit-status coverage incomplete.")
+        return data
 
     def get_check_runs(self, owner: str, repo: str, ref: str) -> list[dict[str, Any]]:
         data = self.get(f"/repos/{owner}/{repo}/commits/{ref}/check-runs", params={"per_page": 100})
-        if isinstance(data, dict):
-            return list(data.get("check_runs") or [])
-        return []
+        if isinstance(data, dict) and isinstance(data.get("check_runs"), list):
+            runs = data["check_runs"]
+            if data.get("total_count") != len(runs):
+                raise RuntimeError("Check-runs coverage incomplete.")
+            return runs
+        raise RuntimeError("Check-runs unavailable.")
 
     def list_open_issues_by_title(self, owner: str, repo: str, title: str) -> list[dict[str, Any]]:
         q = f'repo:{owner}/{repo} is:issue is:open in:title "{title}"'
@@ -295,57 +350,10 @@ class GitHubClient:
             json_body={"sha": sha, "merge_method": merge_method},
         )
 
-    def get_contents(
-        self, owner: str, repo: str, path: str, *, ref: str = "main"
-    ) -> Any:
-        return self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
-
-    def get_file_text(
-        self, owner: str, repo: str, path: str, *, ref: str = "main"
-    ) -> str | None:
-        data = self.get_contents(owner, repo, path, ref=ref)
-        if not isinstance(data, dict) or data.get("type") == "dir":
-            return None
-        encoding = data.get("encoding")
-        content = data.get("content")
-        if encoding == "base64" and isinstance(content, str):
-            import base64
-
-            raw = base64.b64decode(content)
-            return raw.decode("utf-8", errors="replace")
-        if isinstance(content, str) and content:
-            return content
-        download = data.get("download_url")
-        if download:
-            resp = self.session.get(download, timeout=60.0)
-            if resp.status_code == 200:
-                return resp.text
-        return None
-
-    def get_tree(
-        self,
-        owner: str,
-        repo: str,
-        tree_sha: str,
-        *,
-        recursive: bool = True,
-    ) -> dict[str, Any] | None:
-        params = {"recursive": "1"} if recursive else None
-        return self.get(f"/repos/{owner}/{repo}/git/trees/{tree_sha}", params=params)
-
-    def list_branches(
-        self, owner: str, repo: str, *, max_pages: int = 2
-    ) -> list[dict[str, Any]]:
-        return [
-            b
-            for b in self.paginate(f"/repos/{owner}/{repo}/branches", max_pages=max_pages)
-            if isinstance(b, dict)
-        ]
-
     def path_occupied_on_default(
         self, owner: str, repo: str, path: str, *, ref: str = "main"
     ) -> bool:
-        data = self.get_contents(owner, repo, path, ref=ref)
+        data = self.get(f"/repos/{owner}/{repo}/contents/{path}", params={"ref": ref})
         return data is not None
 
     def search_code(self, query: str, *, max_pages: int = 1) -> list[dict[str, Any]]:

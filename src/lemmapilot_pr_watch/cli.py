@@ -13,7 +13,7 @@ from typing import Any
 
 from . import __version__
 from .alerts import deliver
-from .actions import apply_safe_actions_for_findings, process_prepared_submissions
+from .actions import apply_safe_actions_for_findings
 from .classifier import sort_by_priority
 from .config import cross_repo_token, load_config, local_repo_token
 from .discovery import discover
@@ -29,8 +29,10 @@ log = logging.getLogger("lemmapilot_pr_watch")
 
 
 def _setup_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
+    # HTTP/debug logs can contain authorization, private URLs or query text.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("urllib3").setLevel(logging.CRITICAL)
+    logging.getLogger("requests").setLevel(logging.CRITICAL)
 
 
 def _clients(config: dict[str, Any]) -> tuple[GitHubClient, GitHubClient]:
@@ -41,9 +43,9 @@ def _clients(config: dict[str, Any]) -> tuple[GitHubClient, GitHubClient]:
         pause_seconds=float(disc.get("rate_limit_pause_seconds") or 2),
         redact_config=config,
     )
-    cross = cross_repo_token() or local_repo_token()
-    local = local_repo_token() or cross
-    return GitHubClient(token=cross, **kwargs), GitHubClient(token=local, **kwargs)
+    # This public reference observer never receives a cross-repository credential.
+    local = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    return GitHubClient(token=local, **kwargs), GitHubClient(token=local, **kwargs)
 
 
 def _write_public_artifact(config: dict[str, Any], data: Any, path: Path) -> None:
@@ -56,34 +58,12 @@ def _write_public_artifact(config: dict[str, Any], data: Any, path: Path) -> Non
 
 
 def _compact_snapshot(config: dict[str, Any], entries: list[dict[str, Any]], findings: list[dict[str, Any]], parent_alerts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Reduced artifact volume: counts + redacted priority/draft summaries (no bodies)."""
-    def slim(e: dict[str, Any]) -> dict[str, Any]:
-        s = public_safe_pr(config, e)
-        return {
-            "repo": s.get("repo"),
-            "number": s.get("number"),
-            "title": s.get("title"),
-            "url": s.get("url"),
-            "priority_tag": s.get("priority_tag"),
-            "is_draft": s.get("is_draft"),
-            "ci": (s.get("ci") or {}).get("state"),
-            "merger_verdict": s.get("merger_verdict"),
-            "private": s.get("private"),
-        }
-
-    return {
-        "priority_prs": [slim(e) for e in entries if e.get("is_priority")],
-        "draft_prs": [slim(e) for e in entries if e.get("is_draft")],
-        "finding_kinds": sorted({f.get("kind") for f in findings}),
-        "parent_alert_count": len(parent_alerts),
-        "counts": {
-            "total": len(entries),
-            "priority": sum(1 for e in entries if e.get("is_priority")),
-            "drafts": sum(1 for e in entries if e.get("is_draft")),
-            "findings": len(findings),
-            "parent_alerts": len(parent_alerts),
-        },
-    }
+    """Only explicitly observed public records; no private-derived counts."""
+    public = [p for e in entries if not (p := public_safe_pr(config, e))["private"]]
+    return {"priority_prs": [e for e in public if e.get("priority_tag") in {"yang-mills", "bsd", "collatz"}],
+            "draft_prs": [e for e in public if e.get("is_draft")],
+            "findings": public_safe_structure(config, findings),
+            "counts": {}}
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -95,15 +75,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
         entries = [e for e in entries if e.get("is_priority") or e.get("is_draft")]
     entries = sort_by_priority(entries, config)
 
-    ledger = load_ledger(args.ledger)
-    # Persist only public-safe PR views in any on-disk ledger
-    ledger = upsert_prs(ledger, [public_safe_pr(config, e) for e in entries])
+    # Never carry legacy raw/private rows forward into a public output.
+    ledger = public_safe_structure(config, load_ledger(args.ledger))
+    ledger = upsert_prs(ledger, [p for e in entries if not (p := public_safe_pr(config, e))["private"]])
     findings = analyze(entries, config)
-    parent_alerts = evaluate_registrations(cross_client, config, mode=args.mode)
-    children = list(getattr(evaluate_registrations, "last_children", []) or [])
+    parent_alerts = []  # canonical private worker owns parent/receipt reconciliation
     ledger["findings"] = public_safe_structure(config, findings)
     ledger["parent_watch"] = public_safe_structure(config, parent_alerts)
-    ledger["parent_children"] = public_safe_structure(config, children)
     ledger["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ledger["run_kind"] = args.mode
     ledger["version"] = 1
@@ -112,30 +90,22 @@ def cmd_discover(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir or "artifacts")
     # Compact public artifacts only (no full bodies / private names)
     _write_public_artifact(config, _compact_snapshot(config, entries, findings, parent_alerts), artifact_dir / "snapshot.json")
-    _write_public_artifact(
-        config,
-        {"findings": findings, "parent_watch": parent_alerts, "parent_children": children},
-        artifact_dir / "findings.json",
-    )
+    _write_public_artifact(config, {"findings": findings, "parent_watch": parent_alerts}, artifact_dir / "findings.json")
 
     if args.force_ledger_write:
+        assert_no_private_leak(config, ledger)
         save_ledger(ledger, args.ledger, only_if_changed=False)
     log.info(
         "entries=%s findings=%s parent_alerts=%s hash=%s",
-        len(entries),
-        len(findings),
-        len(parent_alerts),
+        len(ledger.get("prs", [])),
+        len(ledger.get("findings", [])),
+        0,
         ledger["content_hash"][:12],
     )
 
     if args.actions:
         by_key = {(p["repo"], int(p["number"])): p for p in entries}
         action_results = apply_safe_actions_for_findings(cross_client, config, findings, by_key)
-        action_results.extend(
-            process_prepared_submissions(
-                cross_client, config, children=children, parent_alerts=parent_alerts
-            )
-        )
         _write_public_artifact(config, action_results, artifact_dir / "actions.json")
 
     if args.owner_merge:
@@ -167,6 +137,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
             if not e.get("is_priority"):
                 continue
             s = public_safe_pr(config, e)
+            if s["private"]:
+                continue
             print(
                 f"- [{s.get('priority_tag')}] {s.get('repo')}#{s.get('number')} "
                 f"draft={s.get('is_draft')} ci={(s.get('ci') or {}).get('state')} "
@@ -182,38 +154,28 @@ def cmd_classify(args: argparse.Namespace) -> int:
     text = args.text
     if args.file:
         text = Path(args.file).read_text(encoding="utf-8")
-    result = classify_text(text or "", config)
-    print(json.dumps({"tag": result.tag, "matched": result.matched_patterns}, indent=2))
+    # Arbitrary text or file contents may be private; no derived classification in public logs.
+    print("Classify locally in the private authorized worker.")
     return 0
 
 
 def cmd_digest(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     cross_client, issue_client = _clients(config)
-    ledger = load_ledger(args.ledger)
+    ledger = public_safe_structure(config, load_ledger(args.ledger))
     findings = ledger.get("findings") or []
     parent_alerts = ledger.get("parent_watch") or []
     artifact_dir = Path(args.artifact_dir or "artifacts")
     if not args.offline:
         entries = discover(cross_client, config, priority_only=False, deep=True)
         findings = analyze(entries, config)
-        parent_alerts = evaluate_registrations(cross_client, config, mode="hourly")
-        children = list(getattr(evaluate_registrations, "last_children", []) or [])
+        parent_alerts = []  # canonical private worker owns parent/receipt reconciliation
         _write_public_artifact(
             config,
             _compact_snapshot(config, entries, findings, parent_alerts),
             artifact_dir / "snapshot.json",
         )
-        _write_public_artifact(
-            config,
-            {"findings": findings, "parent_watch": parent_alerts, "parent_children": children},
-            artifact_dir / "findings.json",
-        )
-        if args.actions:
-            prepared = process_prepared_submissions(
-                cross_client, config, children=children, parent_alerts=parent_alerts
-            )
-            _write_public_artifact(config, prepared, artifact_dir / "prepared_submissions.json")
+        _write_public_artifact(config, {"findings": findings, "parent_watch": parent_alerts}, artifact_dir / "findings.json")
         if args.owner_merge:
             merge_results = run_owner_merge_sweep(cross_client, config, entries, findings)
             _write_public_artifact(config, merge_results, artifact_dir / "owner_merge.json")
@@ -236,31 +198,18 @@ def cmd_digest(args: argparse.Namespace) -> int:
 def cmd_parent_watch(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     cross_client, issue_client = _clients(config)
-    alerts = evaluate_registrations(cross_client, config, mode="hourly")
-    children = list(getattr(evaluate_registrations, "last_children", []) or [])
-    payload = {
-        "children": public_safe_structure(config, children),
-        "alerts": public_safe_structure(config, alerts),
-    }
-    print(json.dumps(payload, indent=2))
-    artifact_dir = Path(args.artifact_dir or "artifacts")
-    _write_public_artifact(config, payload, artifact_dir / "parent_watch.json")
-    if args.actions:
-        prepared = process_prepared_submissions(
-            cross_client, config, children=children, parent_alerts=alerts
-        )
-        _write_public_artifact(config, prepared, artifact_dir / "prepared_submissions.json")
-        print(json.dumps(prepared, indent=2))
-    if not args.read_only:
-        deliver(
-            issue_client,
-            config,
-            [],
-            alerts,
-            run_kind="parent-watch",
-            write_issue=args.tracking_issue,
-            email_state_path=artifact_dir / "alert_state.json",
-        )
+    alerts = []  # canonical private worker owns parent/receipt reconciliation
+    safe = public_safe_structure(config, alerts)
+    print(json.dumps(safe, indent=2))
+    deliver(
+        issue_client,
+        config,
+        [],
+        alerts,
+        run_kind="parent-watch",
+        write_issue=args.tracking_issue,
+        email_state_path=Path(args.artifact_dir or "artifacts") / "alert_state.json",
+    )
     return 0
 
 
@@ -297,15 +246,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--offline", action="store_true")
     g.add_argument("--tracking-issue", action="store_true")
     g.add_argument("--owner-merge", action="store_true")
-    g.add_argument("--actions", action="store_true", help="Attempt gated prepared submissions")
     g.add_argument("--outreach-dir", default=None)
     g.set_defaults(func=cmd_digest)
 
     w = sub.add_parser("parent-watch", help="Evaluate parent-merge registrations")
     w.add_argument("--tracking-issue", action="store_true")
     w.add_argument("--artifact-dir", default="artifacts")
-    w.add_argument("--actions", action="store_true", help="Attempt gated prepared submissions")
-    w.add_argument("--read-only", action="store_true", help="Skip alert delivery writes")
     w.set_defaults(func=cmd_parent_watch)
 
     return p
@@ -315,7 +261,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except Exception:
+        # Do not print traceback, source paths, API errors or payloads in public logs.
+        log.error("Observer failed closed; check authorized private diagnostics.")
+        return 1
 
 
 if __name__ == "__main__":

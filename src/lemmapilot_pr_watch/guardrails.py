@@ -60,7 +60,7 @@ def check_action(
     if duplicates_target:
         return GuardrailResult(False, "Never duplicate an occupied target.", action)
     if repo is not None and number is not None and is_protected(config, repo, number):
-        return GuardrailResult(False, f"Protected PR {repo}#{number} must be left alone.", action)
+        return GuardrailResult(False, "Protected PR must be left alone.", action)
 
     actions_cfg = config.get("actions") or {}
     if actions_cfg.get("dry_run", True):
@@ -76,4 +76,6 @@ def check_action(
     if required and not actions_cfg.get(required):
         return GuardrailResult(False, f"Action {action} disabled in config (explicit opt-in required).", action)
 
-    return GuardrailResult(True, "ok", action)
+    # Hard deployment interlock; explicit future implementation and owner authorization
+    # are required. Config flags alone cannot delegate the canonical worker's authority.
+    return GuardrailResult(False, "Reference observer only; live writes are not authorized.", action)
