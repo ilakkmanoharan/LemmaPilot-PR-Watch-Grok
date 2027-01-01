@@ -11,7 +11,8 @@ from lemmapilot_pr_watch.actions import (
 )
 from lemmapilot_pr_watch.alerts import batch_fingerprint, should_send_email
 from lemmapilot_pr_watch.config import load_config
-from lemmapilot_pr_watch.guardrails import FORBIDDEN_ACTIONS, check_action
+from lemmapilot_pr_watch.guardrails import CENTRAL_WORKER_ACTIONS, FORBIDDEN_ACTIONS, GuardrailResult, check_action
+from unittest.mock import patch
 from lemmapilot_pr_watch.outreach import draft_maintainer_message, write_drafts
 
 
@@ -91,9 +92,10 @@ def test_batch_pr_not_refreshed():
     client = _DummyClient()
     pr = {"title": "[batch] Two reductions", "head_ref": "b", "head_sha": "abc"}
     assert is_batch_pr(pr)
-    out = refresh_stale_branch(
-        client, cfg, "lefttosolve2/open-math-agents", number=305626, pr=pr, refreshed_heads=set()
-    )
+    with patch("lemmapilot_pr_watch.actions.check_action", return_value=GuardrailResult(True, "isolated fixture", "refresh_stale_branch")):
+        out = refresh_stale_branch(
+            client, cfg, "lefttosolve2/open-math-agents", number=305626, pr=pr, refreshed_heads=set()
+        )
     assert out.get("skipped")
     assert "batch" in out["reason"].lower()
 
@@ -135,12 +137,13 @@ def test_one_refresh_per_head():
     heads: set[str] = set()
     client = _Once()
     pr = {"title": "stale", "head_ref": "feature", "head_sha": sha, "head_repo": head_repo}
-    r1 = refresh_stale_branch(
-        client, cfg, "lefttosolve2/open-math-agents", number=1, pr=pr, refreshed_heads=heads
-    )
-    r2 = refresh_stale_branch(
-        client, cfg, "lefttosolve2/open-math-agents", number=2, pr=pr, refreshed_heads=heads
-    )
+    with patch("lemmapilot_pr_watch.actions.check_action", return_value=GuardrailResult(True, "isolated fixture", "refresh_stale_branch")):
+        r1 = refresh_stale_branch(
+            client, cfg, "lefttosolve2/open-math-agents", number=1, pr=pr, refreshed_heads=heads
+        )
+        r2 = refresh_stale_branch(
+            client, cfg, "lefttosolve2/open-math-agents", number=2, pr=pr, refreshed_heads=heads
+        )
     assert r1["ok"] is True
     assert r2.get("skipped")
 
@@ -174,7 +177,7 @@ def test_open_submission_never_ok_for_noop_without_token(monkeypatch):
         title="[batch] x",
     )
     assert out["ok"] is False
-    assert "CROSS_REPO_TOKEN" in out["reason"]
+    assert "Central hourly worker" in out["reason"]
 
 
 def test_prepared_submission_requires_file_on_head(monkeypatch):
@@ -306,7 +309,7 @@ def test_occupied_target_refused(monkeypatch):
         verified=True,
     )
     assert out["ok"] is False
-    assert "occupied" in out["reason"].lower()
+    assert "Central hourly worker" in out["reason"]
 
 
 def test_outreach_never_auto_sends(tmp_path):
@@ -349,55 +352,25 @@ def test_email_dedupe_skips_unchanged_priority():
     )
 
 
-def test_mark_pr_ready_uses_graphql_and_verifies():
+def test_mark_pr_ready_is_disabled_before_any_network_call():
+    from unittest.mock import Mock
     from lemmapilot_pr_watch.github_client import GitHubClient
 
-    calls: list[str] = []
+    session = Mock()
+    session.headers = {}
+    client = GitHubClient(token="x", session=session, respect_rate_limit=False, allow_writes=True)
+    try:
+        client.mark_pr_ready("o", "r", 1)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("observer promoted a PR")
+    session.post.assert_not_called()
+    session.request.assert_not_called()
 
-    class _Sess:
-        headers: dict = {}
 
-        def request(self, method, url, params=None, json=None, timeout=60):  # noqa: ANN001
-            class R:
-                status_code = 200
-                content = b"{}"
-                text = "{}"
-                headers = {}
-
-                def json(self):
-                    if "/pulls/" in url and method == "GET":
-                        return {"draft": False, "number": 1}
-                    return {}
-
-            return R()
-
-        def post(self, url, json=None, timeout=60):  # noqa: ANN001
-            calls.append(json.get("query", "") if json else "")
-
-            class R:
-                status_code = 200
-                text = "{}"
-                headers = {}
-
-                def json(self_inner):
-                    q = (json or {}).get("query", "")
-                    if "markPullRequestReadyForReview" in q:
-                        return {
-                            "data": {
-                                "markPullRequestReadyForReview": {
-                                    "pullRequest": {"number": 1, "isDraft": False, "url": "u"}
-                                }
-                            }
-                        }
-                    return {
-                        "data": {
-                            "repository": {"pullRequest": {"id": "PR_kw", "isDraft": True}}
-                        }
-                    }
-
-            return R()
-
-    client = GitHubClient(token="x", session=_Sess(), respect_rate_limit=False, allow_writes=True)
-    out = client.mark_pr_ready("o", "r", 1)
-    assert out["verified_draft"] is False
-    assert any("markPullRequestReadyForReview" in q for q in calls)
+def test_all_variable_overrides_cannot_activate_central_worker_actions():
+    cfg = load_config()
+    cfg["actions"].update(dry_run=False, **{action: True for action in CENTRAL_WORKER_ACTIONS})
+    for action in CENTRAL_WORKER_ACTIONS:
+        assert not check_action(action, cfg).allowed

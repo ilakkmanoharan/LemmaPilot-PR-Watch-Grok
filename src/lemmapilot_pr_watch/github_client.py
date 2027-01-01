@@ -17,14 +17,14 @@ log = logging.getLogger(__name__)
 API = "https://api.github.com"
 GRAPHQL = "https://api.github.com/graphql"
 
-# Opt-in write allowlist (relative API paths). POST /repos/.../merges is never allowed.
+# Even an explicitly write-enabled client is limited to this observer's issue.
+LOCAL_WATCH_REPO = "ilakkmanoharan/LemmaPilot-PR-Watch-Grok"
+_LOCAL_ISSUES = re.escape(f"/repos/{LOCAL_WATCH_REPO}/issues")
 _WRITE_ALLOW = (
-    re.compile(r"^POST:/repos/[^/]+/[^/]+/issues$"),
-    re.compile(r"^PATCH:/repos/[^/]+/[^/]+/issues/\d+$"),
-    re.compile(r"^PUT:/repos/[^/]+/[^/]+/pulls/\d+/update-branch$"),
-    re.compile(r"^POST:/repos/[^/]+/[^/]+/pulls$"),
-    re.compile(r"^PUT:/repos/[^/]+/[^/]+/pulls/\d+/merge$"),
+    re.compile(rf"^POST:{_LOCAL_ISSUES}$"),
+    re.compile(rf"^PATCH:{_LOCAL_ISSUES}/[1-9]\d*$"),
 )
+_TRANSIENT_GET_ERRORS = {500, 502, 503, 504}
 
 
 class GitHubClient:
@@ -94,11 +94,25 @@ class GitHubClient:
                 raise RuntimeError("Read-only observer: mutation not authorized.")
             self._assert_write_allowed(method, path)
         url = f"{API}{path}"
-        try:
-            response = self.session.request(method, url, params=params, json=json_body, timeout=timeout)
-        except requests.RequestException:
-            raise RuntimeError("GitHub API connection failed.") from None
-        self._wait_for_rate_limit(response)
+        for attempt in range(2):
+            try:
+                response = self.session.request(method, url, params=params, json=json_body, timeout=timeout)
+            except requests.RequestException:
+                raise RuntimeError("GitHub API connection failed.") from None
+            # One bounded retry for a transient read failure; never retry writes,
+            # throttling responses, or a response signaling exhausted rate budget.
+            remaining = response.headers.get("X-RateLimit-Remaining")
+            can_retry = remaining is None or (remaining.isdigit() and int(remaining) > 5)
+            if (
+                method.upper() == "GET" and attempt == 0
+                and response.status_code in _TRANSIENT_GET_ERRORS
+                and not response.headers.get("Retry-After") and can_retry
+            ):
+                log.warning("Transient GitHub read failure; retrying once.")
+                time.sleep(min(max(self.pause_seconds, 0), 2))
+                continue
+            self._wait_for_rate_limit(response)
+            break
         if response.status_code == 404:
             return None
         if response.status_code >= 400:
@@ -112,13 +126,7 @@ class GitHubClient:
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         stripped = query.lstrip()
-        is_mutation = stripped.startswith("mutation")
-        if is_mutation:
-            if not self.allow_writes:
-                raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
-            if "markPullRequestReadyForReview" not in query:
-                raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
-        elif not stripped.startswith("query"):
+        if not re.match(r"^query(?:\s|\(|\{)", stripped):
             raise RuntimeError("Read-only observer: GraphQL mutation not authorized.")
         try:
             response = self.session.post(
@@ -284,26 +292,9 @@ class GitHubClient:
         return pr.get("id")
 
     def mark_pr_ready(self, owner: str, repo: str, number: int) -> dict[str, Any]:
-        """Convert draft PR to ready-for-review via GraphQL; verify result."""
-        node_id = self.pull_node_id(owner, repo, number)
-        if not node_id:
-            raise RuntimeError("Could not resolve pull request node id")
-        data = self.graphql(
-            """
-            mutation($id:ID!) {
-              markPullRequestReadyForReview(input:{pullRequestId:$id}) {
-                pullRequest { number isDraft url }
-              }
-            }
-            """,
-            {"id": node_id},
-        )
-        pr = ((data.get("markPullRequestReadyForReview") or {}).get("pullRequest") or {})
-        verified = self.get_pull(owner, repo, number) or {}
-        is_draft = verified.get("draft")
-        if is_draft is True or pr.get("isDraft") is True:
-            raise RuntimeError("markPullRequestReadyForReview did not clear draft flag")
-        return {"graphql": pr, "verified_draft": bool(is_draft), "number": number}
+        """Disabled: the central worker exclusively handles PR promotion."""
+        del owner, repo, number
+        raise RuntimeError("Read-only observer: mutation not authorized.")
 
     def update_pr_branch(self, owner: str, repo: str, number: int) -> dict[str, Any] | None:
         return self.request(

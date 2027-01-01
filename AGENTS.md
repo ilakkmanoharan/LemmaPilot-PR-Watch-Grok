@@ -6,7 +6,18 @@ Do **not** send outreach or X posts automatically. Do **not** write private repo
 
 ## Owner authorization (2026-12-29)
 
-The owner authorized the scheduled PR-Watch pipeline to run in this public repository on **2026-12-29**. Write actions remain **off by default** (`actions.dry_run: true` and per-action flags false). Enable only via repository variables after reviewing `docs/SETUP.md`. Upstream prepared submission stays off by default and must never duplicate an existing path or another hourly proof writer.
+The owner authorized the scheduled PR-Watch pipeline to run in this public repository on **2026-12-29**. Write actions remain **off by default** (`actions.dry_run: true` and per-action flags false). Historical variable-based opt-in has been superseded by the single-writer boundary below. Upstream prepared submission and owner merge belong to the central hourly worker.
+
+## Single-writer boundary (2026-12-29)
+
+Scheduled public observation is authorized. Cross-repository mutation (including
+prepared official delivery, refresh, draft readiness and merge sweep) is hard
+disabled here, regardless of repository variables. Only the existing central
+hourly worker can apply the owner-approved gates and official submission method.
+Private prepared-submission metadata is not loaded into public workflow output.
+The local deduplicated tracking issue remains governed by its separately scoped
+repository token. No upstream or owner-repository write authorization follows
+from a dry-run report.
 
 ## Read first
 

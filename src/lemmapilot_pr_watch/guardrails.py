@@ -20,6 +20,14 @@ FORBIDDEN_ACTIONS = frozenset(
 )
 
 
+# These policy decisions belong to the single central hourly worker, never
+# this observer. Repository variables cannot turn this observer into a writer.
+CENTRAL_WORKER_ACTIONS = frozenset({
+    "mark_draft_ready", "refresh_stale_branch", "open_prepared_submission",
+    "owner_merge_sweep",
+})
+
+
 @dataclass(frozen=True)
 class GuardrailResult:
     allowed: bool
@@ -61,6 +69,9 @@ def check_action(
         return GuardrailResult(False, "Never duplicate an occupied target.", action)
     if repo is not None and number is not None and is_protected(config, repo, number):
         return GuardrailResult(False, "Protected PR must be left alone.", action)
+
+    if action in CENTRAL_WORKER_ACTIONS:
+        return GuardrailResult(False, "Central hourly worker owns this action; observer is read-only.", action)
 
     actions_cfg = config.get("actions") or {}
     if actions_cfg.get("dry_run", True):

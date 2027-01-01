@@ -35,6 +35,8 @@ RECEIPT_LINE = re.compile(
 # Per-child status
 SUBMITTED_BY_OWNER = "submitted_by_owner"
 OCCUPIED_BY_OTHER = "occupied_by_other"
+OCCUPIED_UNKNOWN_AUTHOR = "occupied_unknown_author"
+OCCUPANCY_UNKNOWN = "occupancy_unknown"
 FREE_PREPARED = "free_prepared"
 FREE_UNPREPARED = "free_unprepared"
 
@@ -477,7 +479,11 @@ def _open_prs_for_query(
     """Search open upstream PRs and fetch files, reusing a per-PR cache."""
     q = f"repo:{upstream} is:pr is:open {query}"
     raw = client.get("/search/issues", params={"q": q, "per_page": limit})
-    items = (raw.get("items") if isinstance(raw, dict) else None) or []
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+        raise RuntimeError("Open PR search coverage unavailable.")
+    items = raw["items"]
+    if raw.get("incomplete_results") or int(raw.get("total_count") or 0) > len(items):
+        raise RuntimeError("Open PR search coverage incomplete.")
     owner, _, name = upstream.partition("/")
     out: list[dict[str, Any]] = []
     for item in items[:limit]:
@@ -636,17 +642,25 @@ def classify_child(
     receipt_kind = None
     receipt_ref = None
 
-    # 1) Exact child proof/reduction on upstream main
-    main_hits = [p for p in wiki_paths if path_belongs_to_child(p, stem, hypothesis)]
-    if not main_hits:
-        for path in paths:
+    # Wiki entries are hints, not evidence that a file is currently on main.
+    # Preserve confirmed occupancy even if the independent author lookup fails.
+    coverage_incomplete = False
+    main_hits = []
+    for path in dict.fromkeys([p for p in sorted(wiki_paths) if path_belongs_to_child(p, stem, hypothesis)] + paths):
+        try:
             if client.get_contents(owner, name, path, ref="main") is not None:
                 main_hits.append(path)
+        except RuntimeError:
+            coverage_incomplete = True
+            log.warning("Child occupancy read unavailable; retaining partial coverage.")
     if main_hits:
         occupied_path = main_hits[0]
-        occupied_author = _file_author_on_main(client, owner, name, occupied_path)
         receipt_kind = "upstream_main"
         receipt_ref = f"https://github.com/{upstream}/blob/main/{occupied_path}"
+        try:
+            occupied_author = _file_author_on_main(client, owner, name, occupied_path)
+        except RuntimeError:
+            log.warning("Occupied child author lookup unavailable; credit undetermined.")
 
     # 2) Open upstream PR containing that child's file (any author).
     # Search the child node, not only the parent stem: stem search ranks many
@@ -662,8 +676,9 @@ def classify_child(
                     cache=pr_cache if pr_cache is not None else {},
                     limit=8,
                 )
-            except Exception as exc:  # noqa: BLE001
-                log.debug("child PR search failed for %s: %s", node, exc)
+            except (RuntimeError, ValueError, TypeError):
+                log.warning("Child PR search coverage unavailable.")
+                coverage_incomplete = True
                 child_prs = []
             hit = _match_open_pr(child_prs, stem, hypothesis)
         if hit:
@@ -703,7 +718,7 @@ def classify_child(
 
     prepared_locs: list[str] = []
     prepared = False
-    if not occupied_path:
+    if not occupied_path and not coverage_incomplete:
         prepared_locs = prepared_index.locations_for(stem, hypothesis)
         prepared = bool(prepared_locs)
 
@@ -712,30 +727,40 @@ def classify_child(
         severity = None
         blocker = f"Child {node} already submitted by {author} via {receipt_kind}."
         next_action = "No new submission. Track merge and credit only."
+    elif occupied_path and not occupied_author:
+        status = OCCUPIED_UNKNOWN_AUTHOR
+        severity = "P2"
+        blocker = f"Child {node} is occupied; author unresolved."
+        next_action = "Do not duplicate or assign credit; recheck author read-only."
     elif occupied_path:
         status = OCCUPIED_BY_OTHER
         severity = None
         who = occupied_author or "another author"
         blocker = f"Child {node} occupied on upstream by {who} ({receipt_kind})."
         next_action = "Do not duplicate an occupied target. Record lineage if credit is missing."
+    elif coverage_incomplete:
+        status = OCCUPANCY_UNKNOWN
+        severity = "P1"
+        blocker = f"Child {node} occupancy coverage incomplete."
+        next_action = "Do not submit or assign credit; recheck coverage read-only."
     elif prepared:
         status = FREE_PREPARED
         severity = "P0"
         blocker = (
-            f"Parent reduction merged; child {node} is free and a matching prepared file "
+            f"Parent reduction merged; child {node} appears unoccupied in bounded reads and a matching prepared file "
             f"exists ({', '.join(prepared_locs)}), with no official receipt."
         )
         next_action = (
-            "Submit the prepared child now if the target is still free; never duplicate. "
+            "Central hourly worker: independently establish exact eligibility, checker and lease; never duplicate. "
             "Accept only a PR commit or a verified site receipt matching author and exact path."
         )
     else:
         status = FREE_UNPREPARED
         severity = "P2"
         blocker = (
-            f"Parent reduction merged; child {node} is free and no prepared owner file was found."
+            f"Parent reduction merged; child {node} appears unoccupied in bounded reads; no prepared owner file was found."
         )
-        next_action = "Prepare the child proof or reduction on an owner fork branch, then submit if still free."
+        next_action = "Central hourly worker: independently assess exact eligible proof and available target."
 
     return ChildStatus(
         parent_ref="",
@@ -803,14 +828,18 @@ def scan_parent_children(
             try:
                 files = client.get_pull_files(owner, name, number, max_pages=2)
             except Exception as exc:  # noqa: BLE001
-                log.debug("parent files failed %s: %s", parent_ref, exc)
+                log.warning("Parent files unavailable; scan coverage partial.")
                 continue
             reductions = [f for f in files if REDUCTION_PATH.match(f)]
             for red in reductions:
                 stem = reduction_stem(red)
                 if not stem:
                     continue
-                source = _read_reduction_source(client, owner, name, red, number)
+                try:
+                    source = _read_reduction_source(client, owner, name, red, number)
+                except RuntimeError:
+                    log.warning("Parent reduction read unavailable; scan coverage partial.")
+                    continue
                 hyps = parse_hypotheses(source)
                 if not hyps:
                     log.info("no H1..Hn declarations in %s; skipping child enumeration", red)
@@ -830,7 +859,7 @@ def scan_parent_children(
                             client, upstream, stem, cache=pr_cache, limit=8
                         )
                     except Exception as exc:  # noqa: BLE001
-                        log.debug("open PR search failed for %s: %s", stem, exc)
+                        log.warning("Parent-stem PR search unavailable; checking each child separately.")
                         stem_pr_cache[cache_key] = []
                 for hyp in hyps:
                     child = classify_child(
@@ -858,7 +887,7 @@ def scan_parent_children(
 def alerts_from_children(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
     alerts: list[dict[str, Any]] = []
     for c in children:
-        if c.get("status") not in {FREE_PREPARED, FREE_UNPREPARED}:
+        if c.get("status") not in {FREE_PREPARED, FREE_UNPREPARED, OCCUPANCY_UNKNOWN, OCCUPIED_UNKNOWN_AUTHOR}:
             continue
         alerts.append(
             {

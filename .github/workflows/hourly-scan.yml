@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
   issues: write
-  pull-requests: write
+  pull-requests: read
 
 concurrency:
   group: lemmapilot-hourly-scan
@@ -48,20 +48,12 @@ jobs:
           ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
           ALERT_SMTP_PASSWORD: ${{ secrets.ALERT_SMTP_PASSWORD }}
           ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
-          LEMMAPILOT_DRY_RUN: ${{ vars.LEMMAPILOT_DRY_RUN || 'true' }}
-          LEMMAPILOT_MARK_DRAFT_READY: ${{ vars.LEMMAPILOT_MARK_DRAFT_READY || 'false' }}
-          LEMMAPILOT_REFRESH_STALE: ${{ vars.LEMMAPILOT_REFRESH_STALE || 'false' }}
-          LEMMAPILOT_OPEN_SUBMISSION: ${{ vars.LEMMAPILOT_OPEN_SUBMISSION || 'false' }}
-          LEMMAPILOT_OWNER_MERGE_SWEEP: ${{ vars.LEMMAPILOT_OWNER_MERGE_SWEEP || 'false' }}
-          LEMMAPILOT_PREPARED_SUBMISSIONS: ${{ vars.LEMMAPILOT_PREPARED_SUBMISSIONS || secrets.LEMMAPILOT_PREPARED_SUBMISSIONS }}
         run: |
           mkdir -p artifacts
           python -m lemmapilot_pr_watch discover \
             --mode hourly \
             --artifact-dir artifacts \
             --tracking-issue \
-            --actions \
-            --owner-merge \
             --print-priority
           python -m lemmapilot_pr_watch parent-watch \
             --artifact-dir artifacts \
@@ -74,8 +66,6 @@ jobs:
           path: |
             artifacts/snapshot.json
             artifacts/findings.json
-            artifacts/actions.json
-            artifacts/owner_merge.json
             artifacts/alert_state.json
           if-no-files-found: ignore
           retention-days: 14
